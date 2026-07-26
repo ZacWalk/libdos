@@ -38,7 +38,7 @@ if(LIBDOS_BUILD_APP)
     include(FetchContent)
     FetchContent_Declare(libdesktop
         GIT_REPOSITORY https://github.com/ZacWalk/libdesktop.git
-        GIT_TAG        1cf7bac62e26fafcf6c0d9d8e725dd5472ce40d9
+        GIT_TAG        ca8fb6b441249096c2976814db1d064df4f13981
     )
     FetchContent_MakeAvailable(libdesktop)
 endif()
