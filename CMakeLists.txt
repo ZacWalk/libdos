@@ -38,7 +38,7 @@ if(LIBDOS_BUILD_APP)
     include(FetchContent)
     FetchContent_Declare(libdesktop
         GIT_REPOSITORY https://github.com/ZacWalk/libdesktop.git
-        GIT_TAG        98d1cfdd1b93ccede39a8423db6f2e1a84f3e694
+        GIT_TAG        8d3375e98c329ac28921797190efe800f25e7341
     )
     FetchContent_MakeAvailable(libdesktop)
 endif()
@@ -103,15 +103,15 @@ if(LIBDOS_BUILD_TOOLS)
 endif()
 
 if(LIBDOS_BUILD_APP)
-    # dui: a window, the picture, the sound and the key mapping, all through
-    # the shared platform layer.
-    platform_add_app(dui
+    # dui: a ui frame, drawn menu, picture texture, sound and key mapping, all
+    # through libdesktop's four libraries.
+    libdesktop_add_app(dui
         SOURCES     app/main.cpp
         DESCRIPTION "dui - DOS emulator"
         OUTPUT_NAME dui
     )
 
-    target_link_libraries(dui PRIVATE libdos libdos_host)
+    target_link_libraries(dui PRIVATE libdos libdos_host libdesktop::ui)
     list(APPEND libdos_targets dui)
     list(APPEND libdos_executables dui)
 endif()
