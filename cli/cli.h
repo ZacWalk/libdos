@@ -5,6 +5,14 @@
 // What demu's parts share: the -- commands in main.cpp, the program runner in
 // runner.cpp and boot mode in boot.cpp.
 
+#include <cstdio>
+
+// Opens a file as fopen does, with the C library each system has.
+FILE* open_file(const char* path, const char* mode);
+
+// Whether two names are the same, ignoring case as DOS ignores it.
+bool same_text(const char* a, const char* b);
+
 // Describes a DOS executable: the MZ header, or that it is a COM file.
 int show_info(const char* path);
 

@@ -144,30 +144,6 @@ public:
 		return -1;
 	}
 
-	// Memory that may be written and then executed. Emitting machine code for
-	// the host is byte manipulation and needs no platform header; getting a
-	// page it can run from is the one part that does. Returning null means the
-	// host cannot do it, and the caller falls back to interpreting.
-	virtual void* code_alloc(uint32_t size)
-	{
-		(void)size;
-		return nullptr;
-	}
-
-	virtual void code_free(void* code, uint32_t size)
-	{
-		(void)code;
-		(void)size;
-	}
-
-	// Called once the bytes are written, so a host can flush whatever caches
-	// the instruction fetch path keeps.
-	virtual void code_commit(void* code, uint32_t size)
-	{
-		(void)code;
-		(void)size;
-	}
-
 	// Diagnostics. The CLI prints these; the GUI drops them.
 	virtual void trace(const char* text) { (void)text; }
 

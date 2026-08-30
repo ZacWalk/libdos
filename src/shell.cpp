@@ -295,7 +295,8 @@ bool shell_run(machine_state& s, const char* name, const char* command_line)
 	}
 
 	const char* leaf = std::strrchr(path, '\\');
-	snprintf(s.shell.program, sizeof(s.shell.program), "%s", leaf != nullptr ? leaf + 1 : path);
+	snprintf(s.shell.program, sizeof(s.shell.program), "%.*s", int(sizeof(s.shell.program) - 1),
+	         leaf != nullptr ? leaf + 1 : path);
 	s.shell.program_running = true;
 	s.exited = false;
 	return true;

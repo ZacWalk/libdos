@@ -1,11 +1,12 @@
 // libdos by Zac Walker
 //
-// The C library for programs built by cc/. There is no linker yet, so a
-// program includes this once rather than linking against it.
+// The C library for DOS programs built with ddc. It is a translation unit of
+// its own, compiled with a program's sources, or a program that is one source
+// includes it once (#include <libc.c>).
 //
-// Everything that talks to the outside world goes through __int21, the thunk
-// the code generator emits. DOS clobbers __bx, __cx, __dx and __cf on every
-// call, so a result has to be copied out before the next one.
+// Everything that talks to the outside world goes through __int21, a builtin
+// of ddc's DOS runtime. DOS clobbers __bx, __cx, __dx and __cf on every call,
+// so a result has to be copied out before the next one.
 
 #ifndef __LIBDOS_LIBC_C__
 #define __LIBDOS_LIBC_C__

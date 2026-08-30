@@ -3,8 +3,8 @@
 
 // libdos by Zac Walker
 //
-// The fixed-width types as this compiler sees them: int is 16-bit and long is
-// 32-bit, so there is no 64-bit type to name.
+// The fixed-width types up to 32 bits, as a 16-bit compiler sees them: int is
+// 16-bit and long is 32-bit.
 
 typedef signed char int8_t;
 typedef unsigned char uint8_t;

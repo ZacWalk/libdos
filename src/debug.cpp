@@ -115,7 +115,9 @@ disassembly disassemble(const machine_state& s, uint16_t segment, uint16_t offse
 		{
 			const char* name = opcode == 0xf0 ? "lock " : (opcode == 0xf2 ? "repne " : "rep ");
 			const disassembly rest = disassemble(s, segment, d.offset);
-			snprintf(result.text, sizeof(result.text), "%s%s", name, rest.text);
+			// What does not fit is cut off.
+			snprintf(result.text, sizeof(result.text), "%s%.*s", name, int(sizeof(result.text) - std::strlen(name) - 1),
+			         rest.text);
 			result.length = uint16_t(d.offset - offset + rest.length);
 			for (int i = 0; i < result.length && i < 15; ++i)
 				snprintf(result.bytes + i * 2, sizeof(result.bytes) - size_t(i) * 2, "%02X",
@@ -136,8 +138,8 @@ disassembly disassemble(const machine_state& s, uint16_t segment, uint16_t offse
 		case 0x38: case 0x39: case 0x3a: case 0x3b:
 			// clang-format on
 			d.modrm(rm, sizeof(rm), reg, sizeof(reg), word_size);
-			snprintf(text, sizeof(text), "%s %s,%s", alu_names[(opcode >> 3) & 7], direction ? reg : rm,
-			         direction ? rm : reg);
+			if (direction) snprintf(text, sizeof(text), "%s %s,%s", alu_names[(opcode >> 3) & 7], reg, rm);
+			else snprintf(text, sizeof(text), "%s %s,%s", alu_names[(opcode >> 3) & 7], rm, reg);
 			break;
 
 			// clang-format off
@@ -230,7 +232,8 @@ disassembly disassemble(const machine_state& s, uint16_t segment, uint16_t offse
 		case 0x8a:
 		case 0x8b:
 			d.modrm(rm, sizeof(rm), reg, sizeof(reg), word_size);
-			snprintf(text, sizeof(text), "mov %s,%s", direction ? reg : rm, direction ? rm : reg);
+			if (direction) snprintf(text, sizeof(text), "mov %s,%s", reg, rm);
+			else snprintf(text, sizeof(text), "mov %s,%s", rm, reg);
 			break;
 		case 0x8c:
 		case 0x8e:

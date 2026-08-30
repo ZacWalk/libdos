@@ -1,46 +1,69 @@
 // libdos by Zac Walker
 //
-// Command line driver: runs the behavioural test suite, and inspects,
-// disassembles and headlessly runs DOS executables.
+// Command line driver: runs the behavioural test suite; inspects,
+// disassembles and headlessly runs DOS executables; and compiles C for DOS
+// with ddc, which it embeds.
 
 #include "cli.h"
 
 #include "../src/machine.h"
 #include "../src/debug.h"
-#include "../host/host-win32.h"
-#include <windows.h>
-#include "../cc/cc.h"
-#include "../cc/support.h"
+#include "../host/folder-host.h"
 #include "../disk/disk-image.h"
 
+#include <ddc.h>
+
 #include <algorithm>
-#include <csetjmp>
+#include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+FILE* open_file(const char* path, const char* mode)
+{
+#ifdef _MSC_VER
+	FILE* file = nullptr;
+	return fopen_s(&file, path, mode) == 0 ? file : nullptr;
+#else
+	return std::fopen(path, mode);
+#endif
+}
+
+bool same_text(const char* a, const char* b)
+{
+	for (; *a != 0 && *b != 0; ++a, ++b)
+		if (std::toupper(static_cast<unsigned char>(*a)) != std::toupper(static_cast<unsigned char>(*b))) return false;
+	return *a == *b;
+}
 
 namespace
 {
 	int checks = 0;
 	int failures = 0;
 
-	LARGE_INTEGER now()
+	// Room for a path on either system.
+	constexpr int path_size = 4096;
+
+	using moment = std::chrono::steady_clock::time_point;
+
+	moment now()
 	{
-		LARGE_INTEGER at;
-		QueryPerformanceCounter(&at);
-		return at;
+		return std::chrono::steady_clock::now();
 	}
 
-	double milliseconds_since(LARGE_INTEGER started)
+	double milliseconds_since(moment started)
 	{
-		LARGE_INTEGER frequency;
-		QueryPerformanceFrequency(&frequency);
-		return double(now().QuadPart - started.QuadPart) * 1000.0 / double(frequency.QuadPart);
+		return std::chrono::duration<double, std::milli>(now() - started).count();
 	}
 
 	void check(bool condition, const char* name)
@@ -63,10 +86,58 @@ namespace
 		}
 	}
 
+	// A folder of the host's own, made for one test or one benchmark run and
+	// removed after it.
+	class scratch_folder
+	{
+	public:
+		scratch_folder()
+		{
+			std::error_code error;
+			const std::filesystem::path temp = std::filesystem::temp_directory_path(error);
+			const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+			for (int attempt = 0; attempt < 100 && !error && path_.empty(); ++attempt)
+			{
+				const std::filesystem::path candidate = temp / ("libdos-host-" + std::to_string(stamp) + "-" +
+				                                                std::to_string(attempt));
+				if (std::filesystem::create_directory(candidate, error)) path_ = candidate;
+			}
+		}
+
+		~scratch_folder()
+		{
+			if (path_.empty()) return;
+			// A read-only file in it would stop the removal on Windows.
+			std::error_code error;
+			for (const auto& entry : std::filesystem::recursive_directory_iterator(path_, error))
+				std::filesystem::permissions(entry.path(), std::filesystem::perms::owner_write,
+				                             std::filesystem::perm_options::add, error);
+			std::filesystem::remove_all(path_, error);
+		}
+
+		scratch_folder(const scratch_folder&) = delete;
+		scratch_folder& operator=(const scratch_folder&) = delete;
+
+		const std::filesystem::path& path() const { return path_; }
+
+	private:
+		std::filesystem::path path_;
+	};
+
+	void check_text(const std::string& actual, const std::string& expected, const char* name)
+	{
+		++checks;
+		if (actual != expected)
+		{
+			++failures;
+			printf("FAIL  %s: got \"%s\", expected \"%s\"\n", name, actual.c_str(), expected.c_str());
+		}
+	}
+
 	bool read_file(const char* path, uint8_t*& data, uint32_t& size)
 	{
-		FILE* file = nullptr;
-		if (fopen_s(&file, path, "rb") != 0 || file == nullptr) return false;
+		FILE* file = open_file(path, "rb");
+		if (file == nullptr) return false;
 		fseek(file, 0, SEEK_END);
 		const long length = ftell(file);
 		fseek(file, 0, SEEK_SET);
@@ -78,7 +149,10 @@ namespace
 		data = new uint8_t[size_t(length)];
 		size = uint32_t(fread(data, 1, size_t(length), file));
 		fclose(file);
-		return size > 0;
+		if (size > 0) return true;
+		delete[] data;
+		data = nullptr;
+		return false;
 	}
 
 	void split_path(const char* path, char* directory, int directory_size, char* name, int name_size)
@@ -96,8 +170,8 @@ namespace
 	// to check a graphics mode from a script.
 	bool write_bmp(const char* path, const uint32_t* pixels, int width, int height)
 	{
-		FILE* file = nullptr;
-		if (fopen_s(&file, path, "wb") != 0 || file == nullptr) return false;
+		FILE* file = open_file(path, "wb");
+		if (file == nullptr) return false;
 
 		const int row_bytes = (width * 3 + 3) & ~3;
 		const uint32_t image_size = uint32_t(row_bytes * height);
@@ -136,8 +210,8 @@ namespace
 
 	bool write_wav(const char* path, const int16_t* samples, uint32_t count)
 	{
-		FILE* file = nullptr;
-		if (fopen_s(&file, path, "wb") != 0 || file == nullptr) return false;
+		FILE* file = open_file(path, "wb");
+		if (file == nullptr) return false;
 
 		const uint32_t data_size = count * 2;
 		const uint32_t file_size = 36 + data_size;
@@ -861,6 +935,24 @@ namespace
 			check(strstr(screen, "exit code 5") != nullptr, "the exit code is reported");
 		}
 		{
+			// A .COM is given every free paragraph and this one keeps them all;
+			// once it ends, the prompt - and MEM - has them back.
+			memory_host host;
+			// clang-format off
+			host.add("C:\\HELLO.COM", {0xb4, 0x09, 0xba, 0x0c, 0x01, 0xcd, 0x21, 0xb8, 0x05, 0x4c, 0xcd, 0x21,
+			                           'H', 'E', 'L', 'L', 'O', '$'});
+			// clang-format on
+			machine m;
+			m.set_host(&host);
+			m.start_shell();
+			uint16_t before = 0, after = 0;
+			dos_alloc(m.state(), 0xffff, before);
+			for (const char* p = "hello\r"; *p != 0; ++p) bios_push_key(m.state(), 0, uint8_t(*p));
+			for (int frame = 0; frame < 30; ++frame) m.exec(m.cycles_per_frame());
+			dos_alloc(m.state(), 0xffff, after);
+			check(m.exit_code() == 5 && before > 0 && after == before, "a program's memory is free again once it ends");
+		}
+		{
 			memory_host host;
 			host.add("C:\\TINY.COM", {0x90});
 			check(run_from_prompt(host, "tiny\r", screen, sizeof(screen)),
@@ -880,159 +972,78 @@ namespace
 		}
 	}
 
-	// Sources held in memory, for compiler tests that include nothing.
-	struct no_sources
+	// One program held in memory, for the compiler tests: ddc asks for it by
+	// its name and finds nothing else, so a test includes nothing.
+	struct text_source
 	{
-		cc_sources base;
+		DdcSources base; // first, so the callback can cast its way back here
+		const char* name;
+		const char* text;
 	};
 
-	int load_nothing(cc_sources*, const char*, const void**, size_t*)
+	int load_text(DdcSources* self, const char* path, const void** bytes, size_t* size)
 	{
-		return 0;
-	}
-
-	no_sources make_no_sources()
-	{
-		no_sources sources = {};
-		sources.base.load = load_nothing;
-		return sources;
+		const text_source* source = reinterpret_cast<const text_source*>(self);
+		if (strcmp(path, source->name) != 0) return 0;
+		*bytes = source->text;
+		*size = strlen(source->text);
+		return 1;
 	}
 
 	// Every compiler test runs at each CPU level, so the 386 encodings are
 	// covered by the same answers rather than by a separate set of checks.
-	cc_cpu compiling_for = cc_cpu_i8086;
+	DdcCpu compiling_for = DDC_CPU_8086;
 
-	cc_options default_options()
+	struct compiled
 	{
-		cc_options options;
-		cc_options_init(&options);
-		return options;
-	}
+		bool ok = false;
+		std::vector<uint8_t> image;
+		std::vector<std::string> functions; // the ones kept, in address order
+		std::string diagnostics;            // as ddc prints them
+		std::string json;                   // the same with each one's code
+	};
 
-	bool compile_text(const char* source, std::vector<uint8_t>& image, const char* name,
-	                  cc_options options = default_options())
+	compiled compile_source(const char* source, const char* name, int optimisation = 2)
 	{
+		text_source sources = {{load_text}, name, source};
+		DdcDosOptions options;
+		ddc_dos_options_init(&options);
 		options.cpu = compiling_for;
-		no_sources sources = make_no_sources();
-		cc_result result = cc_compile(source, name, &sources.base, nullptr, 0, &options);
-		if (!result.ok) printf("      %s(%d): %s\n", name, result.line, result.message);
-		image.assign(result.image, result.image + result.image_size);
-		const bool ok = result.ok != 0;
-		cc_result_free(&result);
-		return ok;
+		options.optimisation = optimisation;
+		DdcDosResult result;
+		compiled out;
+		out.ok = ddc_dos_compile(&name, 1, &sources.base, &options, &result) != 0;
+		if (out.ok) out.image.assign(result.image, result.image + result.image_size);
+		for (int i = 0; i < result.function_count; ++i) out.functions.emplace_back(result.functions[i].name);
+		out.diagnostics = result.diagnostics != nullptr ? result.diagnostics : "";
+		out.json = result.diagnostics_json != nullptr ? result.diagnostics_json : "";
+		ddc_dos_result_free(&result);
+		return out;
 	}
 
-	std::string run_image(const std::vector<uint8_t>& image, host_services* host)
+	bool compile_text(const char* source, std::vector<uint8_t>& image, const char* name, int optimisation = 2)
+	{
+		compiled result = compile_source(source, name, optimisation);
+		if (!result.ok) printf("%s", result.diagnostics.c_str());
+		image = std::move(result.image);
+		return result.ok;
+	}
+
+	// Runs a compiled program as C:\TEST.COM on the processor it was compiled
+	// for - the 8086's code on the strict 8086, which stops at anything an 8088
+	// does not have - and gives back the text screen and the exit code.
+	std::string run_image(const std::vector<uint8_t>& image, host_services* host, int* exit_code = nullptr)
 	{
 		machine m;
+		m.set_cpu_model(compiling_for == DDC_CPU_386 ? cpu_model::i386 : cpu_model::i8086_strict);
 		if (host != nullptr) m.set_host(host);
+		if (exit_code != nullptr) *exit_code = -1;
 		if (!m.load_program(image.data(), uint32_t(image.size()), "C:\\TEST.COM", "")) return "";
 		for (int frame = 0; frame < 400 && !m.exited(); ++frame) m.exec(m.cycles_per_frame());
+		if (exit_code != nullptr && m.exited()) *exit_code = int(m.exit_code());
 		char screen[8192] = {};
 		m.text_screen(screen, sizeof(screen));
 		return screen;
-	}
-
-	// The memory model the C compiler is being rewritten onto: an arena, a
-	// growable list, a sorted table and interned names. Everything the ported
-	// front end will stand on, so it is worth pinning on its own.
-	void test_support()
-	{
-		cc_arena arena;
-		cc_arena_init(&arena, 1024); // small, so the block chain is exercised
-
-		{
-			char* first = (char*)cc_arena_alloc(&arena, 3);
-			char* second = (char*)cc_arena_alloc(&arena, 1);
-			char* large = (char*)cc_arena_alloc(&arena, 40000);
-			check(first != nullptr && second != nullptr && large != nullptr, "the arena hands out memory");
-			if (first && second && large)
-			{
-				check((reinterpret_cast<uintptr_t>(second) & 7) == 0, "every allocation is aligned");
-				check(second >= first + 3, "allocations do not overlap");
-				check(first[0] == 0 && large[39999] == 0, "an allocation arrives zeroed");
-				memset(large, 0x5a, 40000); // a block of its own, so this must not tread on anything
-				check(first[0] == 0, "an oversized allocation gets its own block");
-			}
-
-			const char* text = cc_arena_copy(&arena, "abcdef", 3);
-			check(text != nullptr && strcmp(text, "abc") == 0, "a copy is terminated at the length given");
-		}
-
-		{
-			cc_list list;
-			cc_list_init(&list, int(sizeof(int)));
-			for (int i = 0; i < 100; ++i) *(int*)cc_list_add(&list) = i * 3;
-			check(list.count == 100 && CC_AT(list, int, 99) == 297, "a list grows and keeps its contents");
-
-			cc_list_set_count(&list, 10);
-			check(list.count == 10 && CC_AT(list, int, 9) == 27, "rewinding a list keeps what is left");
-			cc_list_set_count(&list, 12);
-			check(CC_AT(list, int, 11) == 0, "extending a list zeroes what it adds");
-			cc_list_free(&list);
-		}
-
-		{
-			cc_map map;
-			cc_map_init(&map);
-			const int keys[] = {40, 10, 30, 20, 10};
-			for (int i = 0; i < 5; ++i) cc_map_set(&map, keys[i], keys[i] * 2);
-			check(cc_map_count(&map) == 4, "setting a key twice replaces it");
-			check(cc_map_get(&map, 30, -1) == 60, "a key can be found");
-			check(cc_map_get(&map, 35, -1) == -1, "a missing key gives the default");
-			check(cc_map_pair(&map, 0)->key == 10 && cc_map_pair(&map, 3)->key == 40,
-			      "a map is walked in key order whatever order it was filled in");
-			cc_map_free(&map);
-		}
-
-		{
-			cc_names names;
-			cc_names_init(&names, &arena);
-			const int a = cc_intern(&names, "counter", -1);
-			const int b = cc_intern(&names, "counter_x", 7);
-			const int c = cc_intern(&names, "counters", -1);
-			check(a != 0 && a == b, "the same name interns to the same id");
-			check(c != a, "a longer name is a different name");
-			check(strcmp(cc_name_text(&names, a), "counter") == 0, "an id gives its text back");
-			check(strcmp(cc_name_text(&names, 0), "") == 0, "zero is no name at all");
-
-			// Enough to force the table to grow more than once, all still distinct.
-			char name[32] = {};
-			for (int i = 0; i < 1000; ++i)
-			{
-				snprintf(name, sizeof(name), "name_%d", i);
-				cc_intern(&names, name, -1);
-			}
-			check(cc_names_count(&names) == 1002, "growing the table keeps every name exactly once");
-			check(cc_intern(&names, "name_500", -1) == cc_intern(&names, "name_500", -1),
-			      "a name interned before the table grew is still found");
-			cc_names_free(&names);
-		}
-
-		{
-			size_t length = 0;
-			const char* text = cc_normalise_source(&arena, "a\r\nb\rc\n", 7, &length);
-			check(text != nullptr && strcmp(text, "a\nb\nc\n") == 0 && length == 6, "line endings become one thing");
-
-			// clang-format off
-			text = cc_normalise_source(&arena, "\xef\xbb\xbf" "int x;", 9, &length);
-			check(strcmp(text, "int x;") == 0, "a UTF-8 byte order mark is dropped");
-
-			text = cc_normalise_source(&arena, "code\x1a" "junk", 9, &length);
-			check(strcmp(text, "code") == 0 && length == 4, "the text stops at Ctrl+Z");
-
-			const char utf16[] = "\xff\xfe" "i\0n\0t\0 \0=\0";
-			text = cc_normalise_source(&arena, utf16, 12, &length);
-			check(strcmp(text, "int =") == 0, "UTF-16 becomes UTF-8");
-
-			const char pair[] = "\xff\xfe" "\x3d\xd8\x00\xde";
-			// clang-format on
-			text = cc_normalise_source(&arena, pair, 6, &length);
-			check(length == 4 && (unsigned char)text[0] == 0xf0, "a surrogate pair becomes four bytes");
-		}
-
-		cc_arena_free(&arena);
-		check(arena.block == nullptr, "the arena gives everything back at once");
 	}
 
 	void test_compiler()
@@ -1218,8 +1229,8 @@ namespace
 			check(screen.find("OK") != std::string::npos, "the generated code is right where it is clever");
 		}
 
-		// A body copied to its call site has to mean exactly what calling it
-		// would have: the same answers, whatever the size limit is set to.
+		// Calls, small and large, have to mean the same whatever the optimiser
+		// made of them: the same answers unoptimised, at -O2 and at -O3.
 		const char* whole_program =
 			"int __int21(int ax, int bx, int cx, int dx);\n"
 			"void putch(int c) { __int21(0x0200, 0, 0, c); }\n"
@@ -1263,27 +1274,22 @@ namespace
 			"  return 0;\n"
 			"}\n";
 
-		for (const int limit : {0, 24, 200})
+		for (const int level : {0, 2, 3})
 		{
-			cc_options options = default_options();
-			options.inline_limit = limit;
-			check(compile_text(whole_program, image, "inline.c", options),
-			      "the compiler accepts the whole-program test");
+			check(compile_text(whole_program, image, "calls.c", level), "the compiler accepts the whole-program test");
 			if (image.empty()) continue;
 			const std::string screen = run_image(image, nullptr);
-			check(screen.find("OK") != std::string::npos, limit == 0
-			                                                  ? "calling and copying a body agree, with no copying"
-			                                                  : "calling and copying a body agree, with copying");
+			check(screen.find("OK") != std::string::npos,
+			      level == 0 ? "the calls are right unoptimised" : "the calls are right optimised");
 		}
 
-		// A function nothing can reach costs nothing, and one that was copied
-		// everywhere stops being reached.
-		cc_options keep = default_options();
-		keep.drop_unreachable = false;
-		std::vector<uint8_t> lean, fat;
-		check(compile_text(whole_program, lean, "inline.c"), "the lean build compiles");
-		check(compile_text(whole_program, fat, "inline.c", keep), "the kept build compiles");
-		check(!lean.empty() && !fat.empty() && lean.size() < fat.size(), "an unreachable function is left out");
+		// A function nothing can reach is left out of the program.
+		const compiled kept = compile_source(whole_program, "calls.c");
+		const auto has = [&](const char* function)
+		{
+			return std::find(kept.functions.begin(), kept.functions.end(), function) != kept.functions.end();
+		};
+		check(kept.ok && has("fib") && !has("never_called"), "an unreachable function is left out");
 
 		// Function pointers, which reach a callee through a frame slot rather
 		// than a relative call, and goto.
@@ -1425,14 +1431,18 @@ namespace
 
 		// The type of a constant decides how much of it travels: a decimal
 		// literal with a U suffix that fits in 16 bits is an unsigned int, and
-		// a cast narrows a constant the way the register would hold it.
+		// a cast narrows a constant the way the register would hold it. A
+		// floating constant converted to an integer is folded where it is
+		// written, as fixed-point code spells its constants.
 		const char* constants =
 			"int __int21(int ax, int bx, int cx, int dx);\n"
 			"void say(int ok) { __int21(0x0200, 0, 0, ok ? 'Y' : 'N'); }\n"
 			"int main(void) {\n"
+			"  long fraction = (long)(1.02 * 65536);\n"
 			"  __int21(0x0200, 0, 0, '[');\n"
 			"  say(sizeof(65535u) == 2); say(sizeof(40000u) == 2); say(sizeof(40000) == 4);\n"
 			"  say(((unsigned)0x8000 >> 15) == 1); say((unsigned char)0x1ff == 255); say((char)0x80 < 0);\n"
+			"  say(fraction == 66846L);\n"
 			"  __int21(0x0200, 0, 0, ']');\n"
 			"  return 0;\n"
 			"}\n";
@@ -1440,273 +1450,149 @@ namespace
 		if (!image.empty())
 		{
 			const std::string screen = run_image(image, nullptr);
-			check(screen.find("[YYYYYY]") != std::string::npos, "constants keep the type and width C gives them");
+			check(screen.find("[YYYYYYY]") != std::string::npos, "constants keep the type and width C gives them");
+		}
+
+		// A structure assigned whole, which the generated code copies as a
+		// block, and storage that starts zeroed, which the startup clears.
+		const char* copies = "int __int21(int ax, int bx, int cx, int dx);\n"
+							 "struct pair { int a; long b; char tag[5]; };\n"
+							 "struct pair first, second;\n"
+							 "char zeroed[20000];\n"
+							 "int main(void) {\n"
+							 "  struct pair local;\n"
+							 "  first.a = 7; first.b = 70000; first.tag[0] = 'p'; first.tag[4] = 'q';\n"
+							 "  local = first; second = local; local.a = 1;\n"
+							 "  zeroed[19999] = 5;\n"
+							 "  __int21(0x0200, 0, 0, second.a == 7 && second.b == 70000 && second.tag[4] == 'q' &&\n"
+							 "    local.a == 1 && first.a == 7 && zeroed[0] == 0 ? 'S' : 'N');\n"
+							 "  return zeroed[19999];\n"
+							 "}\n";
+		check(compile_text(copies, image, "copies.c"), "the structure copy program compiles");
+		if (!image.empty())
+		{
+			int code = -1;
+			const std::string screen = run_image(image, nullptr, &code);
+			check(screen.find('S') != std::string::npos && code == 5,
+			      "a structure is copied whole, and zeroed storage starts zeroed");
+		}
+
+		// What main returns is the exit code: loops, a switch, structures, a
+		// local array, a string and recursion add up to 252.
+		const char* exits = "int fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\n"
+							"int counter;\n"
+							"int scale(int v, int f) { return (v * f) >> 2; }\n"
+							"struct point { int x; int y; };\n"
+							"struct point grid[4];\n"
+							"int total(int *values, int count) {\n"
+							"  int sum; int i; sum = 0;\n"
+							"  for (i = 0; i < count; i = i + 1) sum = sum + values[i];\n"
+							"  return sum;\n"
+							"}\n"
+							"int length(char *s) { int n; n = 0; while (*s) { n = n + 1; s = s + 1; } return n; }\n"
+							"int main(void) {\n"
+							"  int i; int sum; int local[4]; char *text;\n"
+							"  sum = 0;\n"
+							"  for (i = 0; i < 10; i = i + 1) sum = sum + scale(i, 6);\n"
+							"  counter = 0;\n"
+							"  while (counter < 5) counter = counter + 1;\n"
+							"  switch (counter) { case 4: return 1; case 5: break; default: return 2; }\n"
+							"  for (i = 0; i < 4; i = i + 1) { local[i] = i * 2; grid[i].x = i; grid[i].y = i + 1; }\n"
+							"  sum = sum + total(local, 4);\n"
+							"  for (i = 0; i < 4; i = i + 1) sum = sum + grid[i].x * grid[i].y;\n"
+							"  text = \"abcdef\";\n"
+							"  sum = sum + length(text);\n"
+							"  return sum + fib(12) + counter;\n"
+							"}\n";
+		check(compile_text(exits, image, "exits.c"), "the exit code program compiles");
+		if (!image.empty())
+		{
+			int code = -1;
+			run_image(image, nullptr, &code);
+			check_equal(uint32_t(code), 252, "what main returns is the exit code");
+		}
+
+		// Files in a folder of the host's, made, written, read back, deleted
+		// and gone; calls through a table of pointers; and a program that ends
+		// with AH=4Ch from below main.
+		const char* files = "int __int21(int ax, int bx, int cx, int dx);\n"
+							"extern int __cf;\n"
+							"typedef int (*step_t)(int);\n"
+							"int twice(int v) { return v + v; }\n"
+							"int thrice(int v) { return v * 3; }\n"
+							"step_t steps[2] = { twice, thrice };\n"
+							"void finish(int code) { __int21(0x4c00 + code, 0, 0, 0); }\n"
+							"int main(void) {\n"
+							"  char buffer[8]; int file; int got;\n"
+							"  file = __int21(0x3c00, 0, 0, (int)\"ROUND.TXT\");\n"
+							"  if (__cf) return 1;\n"
+							"  __int21(0x4000, file, 3, (int)\"abc\");\n"
+							"  __int21(0x3e00, file, 0, 0);\n"
+							"  file = __int21(0x3d00, 0, 0, (int)\"ROUND.TXT\");\n"
+							"  got = __int21(0x3f00, file, 8, (int)buffer);\n"
+							"  __int21(0x3e00, file, 0, 0);\n"
+							"  __int21(0x4100, 0, 0, (int)\"ROUND.TXT\");\n"
+							"  if (__cf) return 2;\n"
+							"  if (got != 3 || buffer[2] != 'c') return 3;\n"
+							"  __int21(0x3d00, 0, 0, (int)\"ROUND.TXT\");\n"
+							"  if (!__cf) return 4;\n"
+							"  finish(steps[0](steps[1](7)));\n"
+							"  return 5;\n"
+							"}\n";
+		const scratch_folder scratch;
+		folder_host drive;
+		check(compile_text(files, image, "files.c"), "the file round trip program compiles");
+		if (!image.empty() && !scratch.path().empty() && drive.set_root(scratch.path().string().c_str()))
+		{
+			int code = -1;
+			run_image(image, &drive, &code);
+			check_equal(uint32_t(code), 42,
+			            "files through a host folder, calls through pointers and an exit from below main");
 		}
 	}
 
-	// What the compiler says about a program it refuses, and on which line;
-	// empty if it compiled after all.
-	std::string compile_error(const char* source, int* line = nullptr)
+	// What ddc says about a program it refuses - as JSON, which carries each
+	// diagnostic's code, then as text - or nothing if it compiled after all.
+	std::string refusal(const char* source)
 	{
-		cc_options options = default_options();
-		no_sources sources = make_no_sources();
-		cc_result result = cc_compile(source, "refused.c", &sources.base, nullptr, 0, &options);
-		std::string message = result.ok ? "" : (result.message != nullptr ? result.message : "?");
-		if (line != nullptr) *line = result.line;
-		cc_result_free(&result);
-		return message;
+		const compiled result = compile_source(source, "refused.c");
+		return result.ok ? "" : result.json + result.diagnostics;
 	}
 
-	// Each of these used to compile without a word, into something that did
-	// not do what the source says, or to fail with a message about something
-	// else entirely.
+	// What ddc refuses to compile for DOS, each with the code that says why.
 	void test_compiler_refusals()
 	{
-		const auto refused = [](const char* source, const char* says)
+		const auto refused = [](const char* source, const char* code)
 		{
-			return compile_error(source).find(says) != std::string::npos;
+			return refusal(source).find(std::string("\"code\":\"") + code + "\"") != std::string::npos;
 		};
 
-		check(refused("struct p { int x; };\n"
-		              "int main(void) { struct p a; struct p b; a.x = 1; b = a; return b.x; }\n",
-		              "structure assignment is not supported"),
-		      "structure assignment is refused");
-		check(refused("int a[3];\nint main(void) { a = 5; return 0; }\n", "cannot assign to an array"),
-		      "assigning to an array is refused");
-		check(refused("int main(void) { return 3; }\nint main(void) { return 4; }\n", "redefinition of function"),
-		      "a second definition of a function is refused");
-		check(refused("struct p { int x; };\nstruct p f(void) { struct p r; r.x = 1; return r; }\n"
-		              "int main(void) { return 0; }\n",
-		              "returning a structure"),
-		      "returning a structure is refused");
+		check(refused("long half(long v) { double d = v; return (long)(d / 2); }\n"
+		              "int main(void) { return (int)half(4); }\n",
+		              "ddc.limit.floating-point"),
+		      "floating point at run time is refused");
 		check(refused("struct p { int x; };\nint f(struct p v) { return v.x; }\nint main(void) { return 0; }\n",
-		              "passing a structure by value"),
+		              "ddc.limit.aggregate-argument"),
 		      "a structure parameter is refused");
-
-		int line = 0;
-		const std::string comment = compile_error("int main(void) { return 0; }\n/* never closed\nint x;\n", &line);
-		check(comment.find("unterminated comment") != std::string::npos && line == 2,
-		      "an unterminated comment is reported where it opens");
-		check(refused("#if 1\nint main(void) { return 0; }\n", "unterminated #if"), "an #if with no #endif is refused");
-		const std::string body = compile_error("int main(void)\n{\n\tif (1) {\n\t\treturn 0;\n\t}\n", &line);
-		check(!body.empty() && line == 5, "an error at the end of the file is reported on its last line");
-	}
-
-	// What a hosted image gets instead of DOS. The services are the ones a
-	// compiled program actually asks for, and each is the host's own, so a
-	// native run reads and writes the same files the emulated one does.
-	struct native_registers
-	{
-		uint16_t ax, bx, cx, dx, si;
-	};
-
-	// The generated code calls back with nothing but the block, and there is one
-	// program running at a time, so the host it belongs to is kept here.
-	host_services* native_host = nullptr;
-	jmp_buf native_finished;
-	int native_exit_code = 0;
-
-	// A guest path is relative to the drive the host mounted, and the host wants
-	// it the way DOS spells it.
-	void native_path(const char* text, char* into, size_t size)
-	{
-		if (text[0] != 0 && text[1] == ':') snprintf(into, size, "%s", text);
-		else snprintf(into, size, "C:\\%s", text[0] == '\\' ? text + 1 : text);
-		for (char* at = into; *at != 0; ++at)
-			if (*at >= 'a' && *at <= 'z') *at = char(*at - 'a' + 'A');
-	}
-
-	void native_service(void* block, int number)
-	{
-		uint8_t* memory = static_cast<uint8_t*>(block);
-		native_registers* r = reinterpret_cast<native_registers*>(memory + CC_NATIVE_REGISTERS);
-		uint8_t* carry = memory + CC_NATIVE_CARRY;
-		char path[MAX_PATH] = {};
-		int result = 0;
-
-		*carry = 0;
-		if (number != 0x21) return;
-
-		switch ((r->ax >> 8) & 0xff)
-		{
-		case 0x02:
-			putchar(r->dx & 0xff);
-			r->ax = uint16_t((r->ax & 0xff00) | (r->dx & 0xff));
-			break;
-
-		case 0x09:
-			for (int at = r->dx; at < 0x10000 && memory[at] != '$'; ++at) putchar(memory[at]);
-			break;
-
-		case 0x3c: // create
-			native_path(reinterpret_cast<const char*>(memory + r->dx), path, sizeof(path));
-			result = native_host != nullptr ? native_host->file_create(path, uint8_t(r->cx)) : -1;
-			if (result < 0) *carry = 1;
-			r->ax = uint16_t(result < 0 ? 3 : result);
-			break;
-
-		case 0x3d: // open
-			native_path(reinterpret_cast<const char*>(memory + r->dx), path, sizeof(path));
-			result = native_host != nullptr ? native_host->file_open(path, r->ax & 0xff) : -1;
-			if (result < 0) *carry = 1;
-			r->ax = uint16_t(result < 0 ? 2 : result);
-			break;
-
-		case 0x3e: // close
-			if (native_host != nullptr) native_host->file_close(r->bx);
-			break;
-
-		case 0x3f: // read
-			result = native_host != nullptr ? native_host->file_read(r->bx, memory + r->dx, r->cx) : -1;
-			if (result < 0) *carry = 1;
-			r->ax = uint16_t(result < 0 ? 5 : result);
-			break;
-
-		case 0x40: // write
-			result = native_host != nullptr ? native_host->file_write(r->bx, memory + r->dx, r->cx) : -1;
-			if (result < 0) *carry = 1;
-			r->ax = uint16_t(result < 0 ? 5 : result);
-			break;
-
-		case 0x41: // delete
-			native_path(reinterpret_cast<const char*>(memory + r->dx), path, sizeof(path));
-			if (native_host == nullptr || !native_host->file_delete(path)) *carry = 1;
-			break;
-
-		case 0x4c: // terminate
-			native_exit_code = r->ax & 0xff;
-			longjmp(native_finished, 1);
-
-		default:
-			*carry = 1;
-			r->ax = 1;
-			break;
-		}
-	}
-
-	// Compiles for the machine this is running on, puts the result somewhere it
-	// can be executed, and calls it. The same source through the same front end
-	// and a different back end has to give the same answer as the emulator did,
-	// which is the only claim a second back end is really making.
-	//
-	// The block is the whole of the program's world: code, data and stack, the
-	// 64 KiB a .COM gets, with its address handed to the entry point so that a
-	// guest pointer can stay the 16-bit offset the front end thinks it is.
-	bool run_native(const std::vector<uint8_t>& image, host_services& host, int& answer)
-	{
-#if !defined(_M_X64) && !defined(__x86_64__)
-		(void)image;
-		(void)host;
-		(void)answer;
-		return false; // the back end emits x64, and this is not one
-#else
-		const uint32_t block_size = 0x10000;
-		if (image.size() > block_size) return false;
-
-		void* block = host.code_alloc(block_size);
-		if (block == nullptr) return false;
-		memset(block, 0, block_size);
-		memcpy(block, image.data(), image.size());
-
-		using service_entry = void (*)(void*, int);
-		const service_entry service = native_service;
-		memcpy(static_cast<uint8_t*>(block) + CC_NATIVE_SERVICE, &service, sizeof(service));
-		host.code_commit(block, block_size);
-
-		native_host = &host;
-		native_exit_code = 0;
-		fflush(stdout); // the generated code writes straight to the console
-
-		// A program that exits in the middle comes back here instead of
-		// returning; the generated code has no frames worth unwinding.
-#pragma warning(push)
-#pragma warning(disable : 4611) // the jump skips only native_service and generated code; neither holds a C++ object
-		if (setjmp(native_finished) == 0)
-		{
-			using entry_point = int (*)(void*);
-			const entry_point run = reinterpret_cast<entry_point>(block);
-			answer = run(block) & 0xffff;
-		}
-		else answer = native_exit_code;
-#pragma warning(pop)
-
-		native_host = nullptr;
-		host.code_free(block, block_size);
-		return true;
-#endif
-	}
-
-	void test_native_backend()
-	{
-		// A pointer is a 16-bit offset into the block the host hands the entry
-		// point, exactly as it is under DOS, so arrays, structures and the
-		// address of a local all mean the same thing on both machines.
-		const char* source = "int fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\n"
-							 "int counter;\n"
-							 "int scale(int v, int f) { return (v * f) >> 2; }\n"
-							 "struct point { int x; int y; };\n"
-							 "struct point grid[4];\n"
-							 "int total(int *values, int count) {\n"
-							 "  int sum; int i; sum = 0;\n"
-							 "  for (i = 0; i < count; i = i + 1) sum = sum + values[i];\n"
-							 "  return sum;\n"
-							 "}\n"
-							 "int length(char *s) { int n; n = 0; while (*s) { n = n + 1; s = s + 1; } return n; }\n"
-							 "int main(void) {\n"
-							 "  int i; int sum; int local[4]; char *text;\n"
-							 "  sum = 0;\n"
-							 "  for (i = 0; i < 10; i = i + 1) sum = sum + scale(i, 6);\n"
-							 "  counter = 0;\n"
-							 "  while (counter < 5) counter = counter + 1;\n"
-							 "  switch (counter) { case 4: return 1; case 5: break; default: return 2; }\n"
-							 "  for (i = 0; i < 4; i = i + 1) { local[i] = i * 2; grid[i].x = i; grid[i].y = i + 1; }\n"
-							 "  sum = sum + total(local, 4);\n"
-							 "  for (i = 0; i < 4; i = i + 1) sum = sum + grid[i].x * grid[i].y;\n"
-							 "  text = \"abcdef\";\n"
-							 "  sum = sum + length(text);\n"
-							 "  return sum + fib(12) + counter;\n"
-							 "}\n";
-
-		// What the interpreter says it means, through the 8086 back end.
-		std::vector<uint8_t> guest;
-		cc_options as_dos = default_options();
-		as_dos.cpu = cc_cpu_i8086;
-		{
-			no_sources sources = make_no_sources();
-			cc_result result = cc_compile(source, "native.c", &sources.base, nullptr, 0, &as_dos);
-			check(result.ok != 0, "the differential program compiles for the 8086");
-			guest.assign(result.image, result.image + result.image_size);
-			cc_result_free(&result);
-		}
-		if (guest.empty()) return;
-
-		machine m;
-		int expected = -1;
-		if (m.load_program(guest.data(), uint32_t(guest.size()), "C:\\NATIVE.COM", ""))
-		{
-			for (int frame = 0; frame < 400 && !m.exited(); ++frame) m.exec(m.cycles_per_frame());
-			if (m.exited()) expected = int(m.exit_code());
-		}
-		check(expected == 252, "the emulator agrees on what the program means");
-
-		cc_options as_host = default_options();
-		as_host.machine = cc_machine_x64;
-		no_sources sources = make_no_sources();
-		cc_result native = cc_compile(source, "native.c", &sources.base, nullptr, 0, &as_host);
-		check(native.ok != 0, "the same program compiles for the host");
-		if (!native.ok)
-		{
-			cc_result_free(&native);
-			return;
-		}
-
-		const std::vector<uint8_t> image(native.image, native.image + native.image_size);
-		cc_result_free(&native);
-
-		win32_host host;
-		int answer = -1;
-		if (!run_native(image, host, answer)) return; // not a host that can run it
-		check_equal(uint32_t(answer), uint32_t(expected), "the host back end computes what the emulator computed");
+		check(refused("struct p { int x; };\nstruct p f(void) { struct p r; r.x = 1; return r; }\n"
+		              "int main(void) { struct p q; q = f(); return q.x; }\n",
+		              "ddc.limit.aggregate-return"),
+		      "returning a structure is refused");
+		check(refused("char big[40000];\nchar more[25000];\nint main(void) { return big[0] + more[0]; }\n",
+		              "ddc.dos.image-too-large"),
+		      "a program that does not fit one 64 KiB segment is refused");
+		check(refused("int missing(int v);\nint main(void) { return missing(1); }\n", "ddc.dos.undefined-symbol"),
+		      "a function nothing defines is refused");
+		check(refused("int first(int a, ...) { int b = a; return *__args(b); }\n"
+		              "int main(void) { return first(1, 2); }\n",
+		              "ddc.sema.invalid-args-builtin"),
+		      "__args of anything but a parameter is refused");
+		check(refused("struct s { char c; _Alignas(4) int i; };\nstruct s v;\nint main(void) { return v.i; }\n",
+		              "ddc.limit.over-alignment"),
+		      "alignment past a word is refused");
+		check(refusal("int main(void)\n{\n\tdouble d = 2;\n\treturn (int)d;\n}\n").find("refused.c(3,") !=
+		          std::string::npos,
+		      "a refusal names the file and the line");
 	}
 
 	// A key travels from the host through the keyboard controller, IRQ 1 and
@@ -2518,6 +2404,314 @@ namespace
 		}
 	}
 
+	// The names a search finds, in the order the host gives them.
+	std::string search_names(host_services& host, const char* pattern, uint8_t attributes)
+	{
+		std::string names;
+		host_file_info info;
+		const int search = host.find_first(pattern, attributes, info);
+		if (search < 0) return names;
+		do
+		{
+			if (!names.empty()) names += ' ';
+			names += info.name;
+		} while (host.find_next(search, info));
+		return names;
+	}
+
+	// How many entries of a host folder have a name, ignoring case - which on
+	// a file system that keeps case apart can be more than one.
+	int host_entries_named(const std::filesystem::path& folder, const char* name)
+	{
+		int count = 0;
+		std::error_code error;
+		for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+		{
+			std::string text = entry.path().filename().string();
+			for (char& c : text) c = char(std::toupper(static_cast<unsigned char>(c)));
+			count += text == name ? 1 : 0;
+		}
+		return count;
+	}
+
+	bool host_entry_spelt(const std::filesystem::path& folder, const char* name)
+	{
+		std::error_code error;
+		for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+			if (entry.path().filename().string() == name) return true;
+		return false;
+	}
+
+	// The folder host against a real folder: DOS's view of the host's files -
+	// names in upper case and 8.3, an alias for a long one, found whatever
+	// their case; wildcards as DOS matches them; the attributes; a file that
+	// another handle has open; and nothing outside the folder.
+	void test_folder_host()
+	{
+		namespace fs = std::filesystem;
+		const scratch_folder scratch;
+		check(!scratch.path().empty(), "a scratch folder is made for the host's tests");
+		if (scratch.path().empty()) return;
+
+		const fs::path root = scratch.path() / "drive";
+		std::error_code error;
+		for (const char* folder : {"SUBDIR", "lower", "Long Directory"}) fs::create_directories(root / folder, error);
+		// In this order: Windows numbers the aliases of a name as they are made.
+		// clang-format off
+		const std::pair<const char*, const char*> files[] = {
+			{"GAME.EXE", "MZ"},          {"readme.txt", "read me"},           {"Mixed.Dat", "mixed"},
+			{"NOEXT", "x"},              {"FILE1.TXT", "1"},                  {"FILE.TXT", ""},
+			{"a.b", "ab"},               {"longfilename.text", "first"},      {"longfilename2.text", "second!"},
+			{"my file.txt", "spaced"},   {"SUBDIR/INNER.TXT", "inner"},       {"lower/deep.txt", "deep"},
+			{"Long Directory/x.txt", "x"}};
+		// clang-format on
+		for (const auto& [name, contents] : files)
+		{
+			std::ofstream out(root / name, std::ios::binary);
+			out << contents;
+		}
+		{
+			std::ofstream out(scratch.path() / "outside.txt", std::ios::binary);
+			out << "outside";
+		}
+
+		folder_host host;
+		check(!host.set_root((root / "GAME.EXE").string().c_str()), "a file cannot be the drive");
+		check(!host.set_root((root / "missing").string().c_str()), "nor can a folder that is not there");
+		check(host.set_root(root.string().c_str()), "a folder can be the drive");
+
+		// The names DOS sees, in the order Windows lists them: by the host's
+		// name, ignoring case, after the folder itself and its parent.
+		const auto names = [&](const char* pattern, uint8_t attributes)
+		{
+			return search_names(host, pattern, attributes);
+		};
+		const char* all_files =
+			"A.B FILE.TXT FILE1.TXT GAME.EXE LONGFI~1.TEX LONGFI~2.TEX MIXED.DAT MYFILE~1.TXT NOEXT README.TXT";
+		check_text(names("C:\\*.*", 0x10),
+		           ". .. A.B FILE.TXT FILE1.TXT GAME.EXE LONGDI~1 LONGFI~1.TEX LONGFI~2.TEX LOWER MIXED.DAT "
+		           "MYFILE~1.TXT NOEXT README.TXT SUBDIR",
+		           "a search names everything in upper case and 8.3, a long name by its alias");
+		check_text(names("C:\\*.*", 0), all_files, "a search for files leaves the directories out");
+		check_text(names("C:\\*", 0), all_files, "* is every name");
+		check_text(names("C:\\????????.???", 0), all_files, "so is ????????.???");
+		check_text(names("C:\\*.TXT", 0), "FILE.TXT FILE1.TXT MYFILE~1.TXT README.TXT", "*.TXT is the extension");
+		check_text(names("C:\\FILE?.TXT", 0), "FILE.TXT FILE1.TXT", "a ? matches one character or none at its end");
+		check_text(names("C:\\*.", 0), "NOEXT", "*. is the names with no extension");
+		check_text(names("C:\\*.", 0x10), ". .. LONGDI~1 LOWER NOEXT SUBDIR", "which a directory can be too");
+		check_text(names("C:\\G*.*", 0), "GAME.EXE", "a name can start a pattern");
+		check_text(names("C:\\*.TEXT", 0), "LONGFI~1.TEX LONGFI~2.TEX", "a pattern matches a long name as well");
+		check_text(names("C:\\GAME.EXE", 0), "GAME.EXE", "a search for one name finds it");
+		check_text(names("C:\\readme.txt", 0), "README.TXT", "whatever case either is in");
+		check_text(names("C:\\NOPE.*", 0), "", "a search that matches nothing finds nothing");
+		check_text(names("C:\\SUBDIR", 0x10), "SUBDIR", "a search can find a directory");
+		check_text(names("C:\\SUBDIR", 0), "", "but not when it asks for files");
+		check_text(names("C:\\SUBDIR\\*.*", 0x10), ". .. INNER.TXT", "a subdirectory lists itself and its parent");
+		check_text(names("C:\\LOWER\\*.*", 0), "DEEP.TXT", "a directory is searched whatever its case");
+		check_text(names("C:\\LONGDI~1\\*.*", 0), "X.TXT", "and by its alias");
+
+		host_file_info info;
+		check(host.file_info("C:\\GAME.EXE", info) && strcmp(info.name, "GAME.EXE") == 0 && info.size == 2 &&
+		          !info.directory && info.attributes == 0x20,
+		      "a file's name, size and attributes; a new one is marked for archiving");
+		check(host.file_info("C:\\README.TXT", info) && strcmp(info.name, "README.TXT") == 0 && info.size == 7,
+		      "a file is found whatever its case");
+		check(host.file_info("C:\\SUBDIR", info) && info.directory && info.attributes == 0x10 &&
+		          strcmp(info.name, "SUBDIR") == 0,
+		      "a directory's information");
+		check(host.file_info("C:\\LONGFI~2.TEX", info) && strcmp(info.name, "LONGFI~2.TEX") == 0 && info.size == 7,
+		      "a long name is found by its alias");
+		check(host.file_info("C:\\LONGFILENAME.TEXT", info) && strcmp(info.name, "LONGFI~1.TEX") == 0 && info.size == 5,
+		      "and by itself, which DOS then knows by the alias");
+		check(host.file_info("C:\\LONG DIRECTORY\\X.TXT", info) && host.file_info("C:\\LONGDI~1\\X.TXT", info) &&
+		          strcmp(info.name, "X.TXT") == 0,
+		      "a long directory is reached either way");
+		check(host.file_info("C:/SUBDIR/INNER.TXT", info) && host.file_info("\\SUBDIR\\INNER.TXT", info),
+		      "a path can use either slash and leave the drive out");
+		check(!host.file_info("C:\\..\\OUTSIDE.TXT", info) &&
+		          host.file_open("C:\\SUBDIR\\..\\..\\OUTSIDE.TXT", host_open_read) < 0,
+		      "nothing outside the folder can be reached");
+		check(host.directory_exists("C:\\") && host.directory_exists("C:\\LOWER") &&
+		          host.directory_exists("C:\\LONGDI~1") && !host.directory_exists("C:\\GAME.EXE") &&
+		          !host.directory_exists("C:\\NOPE"),
+		      "which directories exist");
+
+		char host_path[1024] = {};
+		check(host.to_host_path("C:\\LOWER\\DEEP.TXT", host_path, int(sizeof(host_path))) &&
+		          fs::equivalent(host_path, root / "lower" / "deep.txt", error),
+		      "a DOS path is the host's file, whatever its case");
+		check(host.to_host_path("C:\\LONGFI~2.TEX", host_path, int(sizeof(host_path))) &&
+		          fs::equivalent(host_path, root / "longfilename2.text", error),
+		      "an alias is the long name's file");
+		check(!host.to_host_path("C:\\..\\OUTSIDE.TXT", host_path, int(sizeof(host_path))),
+		      "and a path out of the folder has no host path");
+
+		{
+			const int alias = host.file_open("C:\\LONGFI~2.TEX", host_open_read);
+			uint8_t text[16] = {};
+			check(alias >= 0 && host.file_read(alias, text, 16) == 7 && memcmp(text, "second!", 7) == 0,
+			      "a long name is opened by its alias");
+			host.file_close(alias);
+		}
+
+		// Reading, writing, seeking and cutting a file short.
+		{
+			const int created = host.file_create("C:\\NEW.DAT", 0);
+			check(created >= 0, "a file is created");
+			check_equal(uint32_t(host.file_write(created, reinterpret_cast<const uint8_t*>("hello world"), 11)), 11,
+			            "a file is written");
+			check_equal(uint32_t(host.file_seek(created, 0, 2)), 11, "a seek to the end is its length");
+			check_equal(uint32_t(host.file_seek(created, 5, 0)), 5, "a seek from the start");
+			check(host.file_truncate(created), "a file is cut short at its position");
+			host.file_close(created);
+			check(host.file_info("C:\\NEW.DAT", info) && info.size == 5, "and stays that length");
+			check(host_entry_spelt(root, "NEW.DAT"), "a file is made with the name DOS gave it");
+
+			// LINK makes its map file and then opens it again; a handle writes
+			// what another one reads, and the file can go while both are open.
+			const int writer = host.file_open("C:\\NEW.DAT", host_open_read_write);
+			const int reader = host.file_open("C:\\NEW.DAT", host_open_read);
+			check(writer >= 0 && reader >= 0, "a file can be open twice");
+			host.file_seek(writer, 0, 2);
+			host.file_write(writer, reinterpret_cast<const uint8_t*>("!"), 1);
+			uint8_t text[16] = {};
+			check(host.file_read(reader, text, 16) == 6 && memcmp(text, "hello!", 6) == 0,
+			      "what one handle writes the other reads");
+			check(host.file_delete("C:\\NEW.DAT"), "a file another handle has open can be deleted");
+			host.file_seek(reader, 0, 0);
+			check(host.file_read(reader, text, 16) == 6, "and the handle still reads it");
+			host.file_close(writer);
+			host.file_close(reader);
+			check(!host.file_info("C:\\NEW.DAT", info), "until it is closed");
+
+			const int renamed = host.file_create("C:\\REN.DAT", 0);
+			check(host.file_rename("C:\\REN.DAT", "C:\\RENAMED.DAT"), "a file another handle has open can be renamed");
+			host.file_close(renamed);
+			check(host.file_info("C:\\RENAMED.DAT", info) && !host.file_info("C:\\REN.DAT", info),
+			      "and is found by its new name");
+			check(!host.file_rename("C:\\RENAMED.DAT", "C:\\GAME.EXE") && host.file_info("C:\\RENAMED.DAT", info) &&
+			          host.file_info("C:\\GAME.EXE", info) && info.size == 2,
+			      "a file is not renamed over another");
+			check(host.file_rename("C:\\RENAMED.DAT", "C:\\SUBDIR\\MOVED.DAT") &&
+			          host.file_info("C:\\SUBDIR\\MOVED.DAT", info),
+			      "a rename can move a file to another directory");
+			check(host.file_rename("C:\\SUBDIR", "C:\\SUBDIR2") && host.directory_exists("C:\\SUBDIR2") &&
+			          host.file_rename("C:\\SUBDIR2", "C:\\SUBDIR"),
+			      "a directory can be renamed");
+
+			const int again = host.file_create("C:\\LOWER\\DEEP.TXT", 0);
+			host.file_close(again);
+			check(again >= 0 && host_entries_named(root / "lower", "DEEP.TXT") == 1 &&
+			          host.file_info("C:\\LOWER\\DEEP.TXT", info) && info.size == 0,
+			      "a file made again replaces the one DOS knows by that name, whatever its case");
+		}
+
+		// Attributes: read-only on every system, hidden, system and archive
+		// where the system keeps them.
+		{
+			check(host.file_set_attributes("C:\\GAME.EXE", 0x01) && host.file_info("C:\\GAME.EXE", info) &&
+			          info.attributes == 0x01,
+			      "a file is made read-only");
+			const int read_only = host.file_open("C:\\GAME.EXE", host_open_read_write);
+			check(read_only >= 0, "a read-only file asked for with write access is opened to read");
+			check(host.file_write(read_only, reinterpret_cast<const uint8_t*>("x"), 1) < 0, "and cannot be written");
+			host.file_close(read_only);
+			check(host.file_create("C:\\GAME.EXE", 0) < 0, "a read-only file is not made again");
+			check(!host.file_delete("C:\\GAME.EXE") && host.file_info("C:\\GAME.EXE", info), "nor deleted");
+			for (const uint8_t attributes : {uint8_t(0x02), uint8_t(0x04), uint8_t(0x06), uint8_t(0x20), uint8_t(0)})
+			{
+				check(host.file_set_attributes("C:\\GAME.EXE", attributes) && host.file_info("C:\\GAME.EXE", info),
+				      "a file's attributes are set");
+				check_equal(info.attributes, attributes, "and read back");
+			}
+			check(host.file_set_attributes("C:\\SUBDIR", 0x02) && host.file_info("C:\\SUBDIR", info) &&
+			          info.attributes == 0x12 && host.file_set_attributes("C:\\SUBDIR", 0) &&
+			          host.file_info("C:\\SUBDIR", info) && info.attributes == 0x10,
+			      "a directory can be hidden, and stays a directory");
+			check(host.make_directory("C:\\LOCKED") && host.file_set_attributes("C:\\LOCKED", 0x01) &&
+			          host.file_info("C:\\LOCKED", info) && info.attributes == 0x11,
+			      "a directory is made read-only");
+			const int inside = host.file_create("C:\\LOCKED\\NEW.TXT", 0);
+			host.file_close(inside);
+			check(inside >= 0 && host.file_delete("C:\\LOCKED\\NEW.TXT"),
+			      "a read-only directory still takes new files and gives them up, as on Windows");
+			check(!host.remove_directory("C:\\LOCKED") && host.directory_exists("C:\\LOCKED"), "but is not removed");
+			check(host.file_set_attributes("C:\\LOCKED", 0) && host.remove_directory("C:\\LOCKED"),
+			      "until it is read-only no more");
+			const int hidden = host.file_create("C:\\HIDDEN.DAT", 0);
+			host.file_close(hidden);
+			check(host.file_set_attributes("C:\\HIDDEN.DAT", 0x02) &&
+			          search_names(host, "C:\\HIDDEN.DAT", 0) == "HIDDEN.DAT",
+			      "a hidden file is listed whatever a search asks for, as Windows lists it");
+		}
+
+		// A copy keeps the date, as COPY does.
+		{
+			const fs::path game = root / "GAME.EXE";
+			fs::last_write_time(game, fs::last_write_time(game, error) - std::chrono::hours(24 * 40), error);
+			host_file_info original;
+			host_file_info copy;
+			check(host.file_copy("C:\\GAME.EXE", "C:\\COPY.EXE") && host.file_info("C:\\GAME.EXE", original) &&
+			          host.file_info("C:\\COPY.EXE", copy) && copy.size == original.size &&
+			          copy.dos_date == original.dos_date && copy.dos_time == original.dos_time,
+			      "a copy keeps the date");
+			check(host.file_copy("C:\\README.TXT", "C:\\COPY.EXE") && host.file_info("C:\\COPY.EXE", copy) &&
+			          copy.size == 7,
+			      "a copy replaces a file of its name");
+			check(host.file_set_attributes("C:\\COPY.EXE", 0x01) && !host.file_copy("C:\\GAME.EXE", "C:\\COPY.EXE") &&
+			          host.file_info("C:\\COPY.EXE", copy) && copy.size == 7 &&
+			          host.file_set_attributes("C:\\COPY.EXE", 0x20),
+			      "but not a read-only one");
+			check(host.file_set_attributes("C:\\README.TXT", 0x06) &&
+			          host.file_copy("C:\\README.TXT", "C:\\COPY2.TXT") && host.file_info("C:\\COPY2.TXT", copy) &&
+			          copy.attributes == 0x26 && host.file_set_attributes("C:\\README.TXT", 0x20),
+			      "a copy has the attributes of what it copied, and is marked for archiving");
+			check(!host.file_copy("C:\\NOPE.TXT", "C:\\NOPE2.TXT"), "a file that is not there is not copied");
+		}
+
+		// Local time: the clock, and the date a file is given.
+		{
+			int year = 0, month = 0, day = 0, weekday = 0, hour = 0, minute = 0, second = 0, hundredths = 0;
+			host.clock(year, month, day, weekday, hour, minute, second, hundredths);
+			check(year >= 2024 && month >= 1 && month <= 12 && day >= 1 && day <= 31 && weekday >= 0 && weekday <= 6 &&
+			          hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59 &&
+			          hundredths >= 0 && hundredths <= 99,
+			      "the clock is a time of day");
+			const int made = host.file_create("C:\\NOW.DAT", 0);
+			host.file_close(made);
+			check(host.file_info("C:\\NOW.DAT", info), "a file made now has information");
+			const int clock_seconds = hour * 3600 + minute * 60 + second;
+			const int file_seconds = (info.dos_time >> 11) * 3600 + ((info.dos_time >> 5) & 63) * 60 +
+			                         (info.dos_time & 31) * 2;
+			check(info.dos_date == uint16_t(((year - 1980) << 9) | (month << 5) | day) &&
+			          std::abs(file_seconds - clock_seconds) <= 4,
+			      "and is dated by the local clock");
+		}
+
+		// Directories, and how many searches can be open at once.
+		{
+			check(host.make_directory("C:\\NEWDIR") && host.directory_exists("C:\\NEWDIR") &&
+			          host_entry_spelt(root, "NEWDIR"),
+			      "a directory is made, with the name DOS gave it");
+			check(!host.make_directory("C:\\NEWDIR") && !host.make_directory("C:\\LOWER"),
+			      "but not over one that is there, whatever its case");
+			check(host.remove_directory("C:\\NEWDIR") && !host.directory_exists("C:\\NEWDIR"),
+			      "a directory is removed");
+			check(!host.remove_directory("C:\\SUBDIR"), "but not while it holds files");
+			check(host.free_space() > 0, "the drive has free space");
+
+			int searches[dos_max_searches] = {};
+			bool all = true;
+			for (int& search : searches)
+			{
+				search = host.find_first("C:\\*.*", 0, info);
+				all = all && search >= 0;
+			}
+			check(all, "as many searches can be open as DOS keeps");
+			for (const int search : searches) host.find_close(search);
+		}
+	}
+
 	// The processor models: the 8086 ones stop at an instruction an 8088
 	// does not have, and behave like an 8086 where it differs.
 	void test_cpu_models()
@@ -3038,7 +3232,7 @@ namespace
 			      "with no disk there is nothing to boot");
 		}
 
-		// cc's INT 13h thunk, as DISKINFO uses it. Mapped, there is no disk:
+		// ddc's INT 13h builtin, as DISKINFO uses it. Mapped, there is no disk:
 		// a reset works and anything else is a bad command, with the carry set.
 		const char* disk_program = "int __int13(int ax, int bx, int cx, int dx);\n"
 								   "int __int21(int ax, int bx, int cx, int dx);\n"
@@ -3097,20 +3291,19 @@ namespace
 		test_sound();
 		test_shell();
 		test_shell_programs();
-		test_support();
-		for (const cc_cpu cpu : {cc_cpu_i8086, cc_cpu_i80386})
+		for (const DdcCpu cpu : {DDC_CPU_8086, DDC_CPU_386})
 		{
 			compiling_for = cpu;
 			test_compiler();
 		}
-		compiling_for = cc_cpu_i8086;
+		compiling_for = DDC_CPU_8086;
 		test_compiler_refusals();
-		test_native_backend();
 		test_keyboard();
 		test_disassembler();
 		test_dos_handles();
 		test_command_line();
 		test_dos_services();
+		test_folder_host();
 		test_cpu_models();
 		test_disk_images();
 		test_boot_mode();
@@ -3119,116 +3312,200 @@ namespace
 		return failures == 0 ? 0 : 1;
 	}
 
-	// Supplies #include files to the compiler from the directory the source
-	// being compiled lives in, then from any directory given with -I.
-	struct directory_sources
+	// What demu --cc and --ccbench are asked to do: the sources, ddc's options
+	// and where the program goes.
+	struct compile_request
 	{
-		cc_sources base; // first, so the callback can cast its way back here
-		std::vector<std::string> directories;
+		std::vector<std::string> sources;
+		std::vector<std::string> includes;
+		std::vector<std::string> defines; // NAME or NAME=VALUE
+		DdcCpu cpu = DDC_CPU_8086;
+		int optimisation = 2;
+		int stack = 0; // ddc's own size unless given
+		const char* output = nullptr;
+		bool map = false;
+	};
+
+	// Reads the command's arguments after its name. Anything that is not an
+	// option is another source; false, having said why, for one it does not know.
+	bool parse_compile_request(int argc, char** argv, bool writes, compile_request& request)
+	{
+		for (int i = 2; i < argc; ++i)
+		{
+			const char* argument = argv[i];
+			const bool has_value = i + 1 < argc;
+			if (argument[0] != '-') request.sources.emplace_back(argument);
+			else if (writes && strcmp(argument, "-o") == 0 && has_value) request.output = argv[++i];
+			else if (strcmp(argument, "-I") == 0 && has_value) request.includes.emplace_back(argv[++i]);
+			else if (strncmp(argument, "-I", 2) == 0 && argument[2] != 0) request.includes.emplace_back(argument + 2);
+			else if (strcmp(argument, "-D") == 0 && has_value) request.defines.emplace_back(argv[++i]);
+			else if (strncmp(argument, "-D", 2) == 0 && argument[2] != 0) request.defines.emplace_back(argument + 2);
+			else if (strncmp(argument, "-O", 2) == 0 && argument[2] >= '0' && argument[2] <= '3' && argument[3] == 0)
+				request.optimisation = argument[2] - '0';
+			else if (strcmp(argument, "--cpu") == 0 && has_value)
+			{
+				const char* name = argv[++i];
+				if (strcmp(name, "8086") != 0 && strcmp(name, "386") != 0)
+				{
+					printf("--cpu is 8086 or 386, not %s\n", name);
+					return false;
+				}
+				request.cpu = strcmp(name, "386") == 0 ? DDC_CPU_386 : DDC_CPU_8086;
+			}
+			else if (strcmp(argument, "--stack") == 0 && has_value)
+			{
+				request.stack = atoi(argv[++i]);
+				if (request.stack < 256 || request.stack > 61440)
+				{
+					printf("--stack is from 256 to 61440 bytes\n");
+					return false;
+				}
+			}
+			else if (writes && strcmp(argument, "--map") == 0) request.map = true;
+			else
+			{
+				printf("Unknown option %s; demu with no arguments lists them\n", argument);
+				return false;
+			}
+		}
+		if (!request.sources.empty()) return true;
+		printf("No C source to compile\n");
+		return false;
+	}
+
+	// Hands ddc each file it asks for - a source, or a place an #include may
+	// be - from the host's disk: ddc opens nothing itself.
+	struct disk_sources
+	{
+		DdcSources base;               // first, so the callback can cast its way back here
 		std::vector<uint8_t> contents; // the file being handed over, alive until the next one
 	};
 
-	int load_from_directory(cc_sources* self, const char* name, const void** bytes, size_t* size)
+	// A file by a name written DOS's way, with either slash, and on a system
+	// whose names have case, whatever the case of each.
+	std::filesystem::path find_file(const char* name)
 	{
-		directory_sources* sources = reinterpret_cast<directory_sources*>(self);
-		for (const std::string& directory : sources->directories)
+		std::string text = name;
+		std::replace(text.begin(), text.end(), '\\', '/');
+		const std::filesystem::path path(text);
+		std::error_code error;
+		if (std::filesystem::exists(path, error)) return path;
+#ifndef _WIN32
+		std::filesystem::path at = path.root_path();
+		for (const std::filesystem::path& part : path.relative_path())
 		{
-			char path[MAX_PATH] = {};
-			snprintf(path, sizeof(path), "%s\\%s", directory.c_str(), name);
-			uint8_t* data = nullptr;
-			uint32_t length = 0;
-			if (!read_file(path, data, length)) continue;
-			sources->contents.assign(data, data + length);
-			delete[] data;
-			*bytes = sources->contents.data();
-			*size = sources->contents.size();
-			return 1;
+			std::filesystem::path match = at / part;
+			if (!std::filesystem::exists(match, error))
+			{
+				for (const auto& entry :
+				     std::filesystem::directory_iterator(at.empty() ? std::filesystem::path(".") : at, error))
+				{
+					if (!same_text(entry.path().filename().string().c_str(), part.string().c_str())) continue;
+					match = entry.path();
+					break;
+				}
+			}
+			at = match;
 		}
-		return 0;
+		return at;
+#else
+		return path;
+#endif
 	}
 
-	// Compiles a C file and returns the .COM image, reporting any error.
-	bool compile_file(const char* path, const std::vector<std::string>& includes,
-	                  const std::vector<std::string>& defines, std::vector<uint8_t>& image, bool quiet,
-	                  const cc_options& options = default_options(), bool map = false)
+	int load_from_disk(DdcSources* self, const char* name, const void** bytes, size_t* size)
 	{
-		uint8_t* data = nullptr;
-		uint32_t size = 0;
-		if (!read_file(path, data, size))
+		disk_sources* sources = reinterpret_cast<disk_sources*>(self);
+		const std::filesystem::path path = find_file(name);
+		std::error_code error;
+		if (!std::filesystem::is_regular_file(path, error)) return 0;
+		std::ifstream file(path, std::ios::binary);
+		if (!file) return 0;
+		sources->contents.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+		*bytes = sources->contents.data();
+		*size = sources->contents.size();
+		return 1;
+	}
+
+	// Compiles the request's sources into a .COM with ddc, printing what it
+	// has to say and, asked for one, a map of the functions kept.
+	bool compile_files(const compile_request& request, std::vector<uint8_t>& image)
+	{
+		const auto pointers = [](const std::vector<std::string>& texts)
 		{
-			printf("Cannot read %s\n", path);
-			return false;
-		}
-		const std::string text(reinterpret_cast<const char*>(data), size);
-		delete[] data;
+			std::vector<const char*> list;
+			list.reserve(texts.size());
+			for (const std::string& text : texts) list.push_back(text.c_str());
+			return list;
+		};
+		const std::vector<const char*> units = pointers(request.sources);
+		const std::vector<const char*> includes = pointers(request.includes);
+		const std::vector<const char*> defines = pointers(request.defines);
 
-		char directory[MAX_PATH] = {};
-		char name[MAX_PATH] = {};
-		split_path(path, directory, MAX_PATH, name, MAX_PATH);
+		DdcDosOptions options;
+		ddc_dos_options_init(&options);
+		options.include_dirs = includes.data();
+		options.include_dir_count = int(includes.size());
+		options.defines = defines.data();
+		options.define_count = int(defines.size());
+		options.cpu = request.cpu;
+		options.optimisation = request.optimisation;
+		if (request.stack != 0) options.stack_size = request.stack;
 
-		directory_sources sources;
-		sources.base.load = load_from_directory;
-		sources.directories.emplace_back(directory);
-		for (const std::string& entry : includes) sources.directories.push_back(entry);
-
-		std::vector<const char*> define_text;
-		define_text.reserve(defines.size());
-		for (const std::string& entry : defines) define_text.push_back(entry.c_str());
-
-		cc_result result = cc_compile(text.c_str(), name, &sources.base,
-		                              define_text.empty() ? nullptr : define_text.data(), int(define_text.size()),
-		                              &options);
-		if (map && result.function_count > 0)
+		disk_sources sources;
+		sources.base.load = load_from_disk;
+		DdcDosResult result;
+		const bool ok = ddc_dos_compile(units.data(), int(units.size()), &sources.base, &options, &result) != 0;
+		fflush(stdout);
+		if (result.diagnostics != nullptr) fputs(result.diagnostics, stderr);
+		if (ok && request.map)
 		{
-			std::vector<std::pair<std::string, int>> sizes;
-			sizes.reserve(size_t(result.function_count));
-			for (int i = 0; i < result.function_count; ++i)
-				sizes.emplace_back(result.functions[i].name, result.functions[i].size);
-			std::sort(sizes.begin(), sizes.end(),
-			          [](const std::pair<std::string, int>& a, const std::pair<std::string, int>& b)
-			{ return a.second > b.second; });
+			std::vector<DdcFunction> functions(result.functions, result.functions + result.function_count);
+			std::stable_sort(functions.begin(), functions.end(),
+			                 [](const DdcFunction& a, const DdcFunction& b) { return a.size > b.size; });
 			int total = 0;
-			for (const auto& entry : sizes) total += entry.second;
-			printf("%d functions, %d bytes of them\n", int(sizes.size()), total);
-			for (const auto& entry : sizes) printf("  %6d  %s\n", entry.second, entry.first.c_str());
+			for (const DdcFunction& function : functions) total += function.size;
+			printf("%d functions, %d bytes of them\n", int(functions.size()), total);
+			for (const DdcFunction& function : functions)
+				printf("  %6d  %04Xh  %s\n", function.size, unsigned(function.address), function.name);
 		}
-		if (!result.ok)
+		if (ok)
 		{
-			printf("%s(%d): %s\n", result.file != nullptr ? result.file : name, result.line,
-			       result.message != nullptr ? result.message : "");
-			cc_result_free(&result);
-			return false;
+			printf("%s: %zu bytes (%d code, %d data), %d zeroed above\n",
+			       std::filesystem::path(request.sources[0]).filename().string().c_str(), result.image_size,
+			       result.code_size, result.data_size, result.bss_size);
+			image.assign(result.image, result.image + result.image_size);
 		}
-		if (!quiet)
-			printf("%s: %d bytes (%d code, %d data)\n", name, result.image_size, result.code_size, result.data_size);
-		image.assign(result.image, result.image + result.image_size);
-		cc_result_free(&result);
-		return true;
+		ddc_dos_result_free(&result);
+		return ok;
 	}
 
-	int compile_command(const char* path, const char* output, const std::vector<std::string>& includes,
-	                    const std::vector<std::string>& defines, const cc_options& options, bool map)
+	int compile_command(const compile_request& request)
 	{
 		std::vector<uint8_t> image;
-		if (!compile_file(path, includes, defines, image, false, options, map)) return 1;
+		if (!compile_files(request, image)) return 1;
 
-		char target[MAX_PATH] = {};
-		if (output != nullptr) snprintf(target, sizeof(target), "%s", output);
+		char target[path_size] = {};
+		if (request.output != nullptr) snprintf(target, sizeof(target), "%s", request.output);
 		else
 		{
-			snprintf(target, sizeof(target), "%s", path);
+			snprintf(target, sizeof(target), "%s", request.sources[0].c_str());
 			char* dot = strrchr(target, '.');
 			if (dot != nullptr) snprintf(dot, sizeof(target) - size_t(dot - target), ".COM");
 		}
 
-		FILE* file = nullptr;
-		if (fopen_s(&file, target, "wb") != 0 || file == nullptr)
+		FILE* file = open_file(target, "wb");
+		if (file == nullptr)
 		{
 			printf("Cannot write %s\n", target);
 			return 1;
 		}
-		fwrite(image.data(), 1, image.size(), file);
-		fclose(file);
+		const bool written = fwrite(image.data(), 1, image.size(), file) == image.size();
+		if (fclose(file) != 0 || !written)
+		{
+			printf("Cannot write %s\n", target);
+			return 1;
+		}
 		printf("Wrote %s\n", target);
 		return 0;
 	}
@@ -3298,11 +3575,11 @@ namespace
 		}
 
 		machine m;
-		char directory[MAX_PATH] = {};
-		char name[MAX_PATH] = {};
-		split_path(path, directory, MAX_PATH, name, MAX_PATH);
+		char directory[path_size] = {};
+		char name[path_size] = {};
+		split_path(path, directory, path_size, name, path_size);
 		char dos_path[160] = {};
-		snprintf(dos_path, sizeof(dos_path), "C:\\%s", name);
+		snprintf(dos_path, sizeof(dos_path), "C:\\%.150s", name);
 		if (!m.load_program(data, size, dos_path, ""))
 		{
 			printf("%s\n", m.error());
@@ -3324,7 +3601,7 @@ namespace
 
 	// Mounts the folder a program lives in and loads it, which is what every
 	// command that actually runs one needs.
-	bool mount_and_load(const char* path, win32_host& host, machine& m, const char* command_line, char* dos_path,
+	bool mount_and_load(const char* path, folder_host& host, machine& m, const char* command_line, char* dos_path,
 	                    int dos_path_size)
 	{
 		uint8_t* data = nullptr;
@@ -3335,9 +3612,9 @@ namespace
 			return false;
 		}
 
-		char directory[MAX_PATH] = {};
-		char name[MAX_PATH] = {};
-		split_path(path, directory, MAX_PATH, name, MAX_PATH);
+		char directory[path_size] = {};
+		char name[path_size] = {};
+		split_path(path, directory, path_size, name, path_size);
 		if (!host.set_root(directory))
 		{
 			printf("Cannot mount %s\n", directory);
@@ -3353,39 +3630,33 @@ namespace
 		return loaded;
 	}
 
-	// What the compiler's output costs the guest: the size of the image, and the
-	// work the program does to run to completion. Both have to come down before
-	// a program the size of a game is worth attempting, and neither is visible
-	// in the host-side --bench numbers.
-	int cc_bench_command(const char* path, const std::vector<std::string>& includes,
-	                     const std::vector<std::string>& defines, const cc_options& options)
+	// What ddc's output costs the guest: the size of the image, and the work
+	// the program does to run to completion, which the host-side --bench
+	// numbers cannot show. The program runs from memory with an empty folder
+	// of its own as its drive, removed afterwards, so nothing is left behind.
+	int compile_bench_command(const compile_request& request)
 	{
 		std::vector<uint8_t> image;
-		if (!compile_file(path, includes, defines, image, false, options)) return 1;
+		if (!compile_files(request, image)) return 1;
 
-		// The program has to exist on a drive the emulator can mount, and it is
-		// not something to leave behind next to the source.
-		char directory[MAX_PATH] = {};
-		if (GetTempPathA(MAX_PATH, directory) == 0) return 1;
-		char target[MAX_PATH] = {};
-		snprintf(target, sizeof(target), "%sCCBENCH.COM", directory);
-		FILE* file = nullptr;
-		if (fopen_s(&file, target, "wb") != 0 || file == nullptr)
+		const scratch_folder drive;
+		folder_host host;
+		if (drive.path().empty() || !host.set_root(drive.path().string().c_str()))
 		{
-			printf("Cannot write %s\n", target);
+			printf("Cannot make a folder for the program's drive\n");
 			return 1;
 		}
-		fwrite(image.data(), 1, image.size(), file);
-		fclose(file);
-
-		win32_host host;
 		machine m;
-		char dos_path[160] = {};
-		if (!mount_and_load(target, host, m, "", dos_path, sizeof(dos_path))) return 1;
+		m.set_host(&host);
+		if (!m.load_program(image.data(), uint32_t(image.size()), "C:\\CCBENCH.COM", ""))
+		{
+			printf("%s\n", m.error());
+			return 1;
+		}
 		m.set_render_enabled(false);
 
 		machine_state& s = m.state();
-		const LARGE_INTEGER started = now();
+		const moment started = now();
 		for (int frame = 0; frame < 36000 && !m.exited(); ++frame) m.exec(m.cycles_per_frame());
 		const double elapsed = milliseconds_since(started);
 		if (!m.exited())
@@ -3400,384 +3671,14 @@ namespace
 		return 0;
 	}
 
-	// ---- a Windows executable around a compiled block ----
-	//
-	// The x64 back end produces the same one-segment image the DOS back end
-	// does, so an .exe is that block plus two pieces of glue: a startup that
-	// hands the program the address of its own block, and a service routine
-	// that turns the INT 21h calls into Windows ones. Nothing is relocated, so
-	// the loader has to honour the image base - which is what lets every
-	// address in here be written now rather than at load time.
-	struct pe_writer
-	{
-		static const uint64_t image_base = 0x400000;
-		static const uint32_t section_rva = 0x1000;
-		static const uint32_t block_size = 0x10000; // code, data and stack
-
-		std::vector<uint8_t> body;                        // the one section, from section_rva onwards
-		std::vector<std::pair<uint32_t, uint32_t>> calls; // where a call is, and the IAT slot it wants
-
-		// clang-format off
-		uint32_t at() const { return uint32_t(body.size()); }
-		uint32_t rva() const { return section_rva + at(); }
-		void u8(int v) { body.push_back(uint8_t(v)); }
-		void u16(int v) { u8(v & 0xff); u8((v >> 8) & 0xff); }
-		void u32(uint32_t v) { u16(int(v & 0xffff)); u16(int((v >> 16) & 0xffff)); }
-		void u64(uint64_t v) { u32(uint32_t(v)); u32(uint32_t(v >> 32)); }
-		void run(std::initializer_list<int> bytes) { for (const int b : bytes) u8(b); }
-		void align(uint32_t to) { while (at() % to != 0) u8(0); }
-		// clang-format on
-
-		// call [rip + slot], which is how an import is reached.
-		void call_import(uint32_t slot)
-		{
-			run({0xff, 0x15});
-			calls.emplace_back(at(), slot);
-			u32(0);
-		}
-
-		void patch(uint32_t position, uint32_t value)
-		{
-			body[position] = uint8_t(value & 0xff);
-			body[position + 1] = uint8_t((value >> 8) & 0xff);
-			body[position + 2] = uint8_t((value >> 16) & 0xff);
-			body[position + 3] = uint8_t((value >> 24) & 0xff);
-		}
-	};
-
-	// The service routine, called the same way the in-process one is: the block
-	// in RCX and the interrupt number in EDX. Only the volatile registers are
-	// touched, because every other one is holding something of the guest's.
-	void write_service(pe_writer& pe, uint32_t std_handle, uint32_t write_file, uint32_t exit_process)
-	{
-		std::vector<uint32_t> to_end;
-
-		pe.run({0x48, 0x83, 0xec, 0x48});       // sub rsp, 48h - shadow space and three locals
-		pe.run({0x48, 0x89, 0x4c, 0x24, 0x30}); // mov [rsp+30h], rcx - the block
-		pe.run({0xc6, 0x81});                   // mov byte [rcx + carry], 0
-		pe.u32(CC_NATIVE_CARRY);
-		pe.u8(0);
-
-		pe.run({0x83, 0xfa, 0x21}); // cmp edx, 21h
-		pe.run({0x75});
-		const uint32_t not_dos = pe.at();
-		pe.u8(0);
-
-		pe.run({0x0f, 0xb7, 0x81}); // movzx eax, word [rcx + registers]
-		pe.u32(CC_NATIVE_REGISTERS);
-		pe.run({0xc1, 0xe8, 0x08}); // shr eax, 8 - the service is in AH
-
-		pe.run({0x83, 0xf8, 0x02, 0x74}); // cmp eax, 2 / je
-		const uint32_t to_character = pe.at();
-		pe.u8(0);
-		pe.run({0x83, 0xf8, 0x09, 0x74}); // cmp eax, 9 / je
-		const uint32_t to_string = pe.at();
-		pe.u8(0);
-		pe.run({0x83, 0xf8, 0x4c, 0x74}); // cmp eax, 4Ch / je
-		const uint32_t to_exit = pe.at();
-		pe.u8(0);
-		pe.run({0xeb});
-		to_end.push_back(pe.at());
-		pe.u8(0);
-
-		// One character: the byte is DL, which is already in the block.
-		const uint32_t character = pe.at();
-		pe.body[to_character] = uint8_t(character - to_character - 1);
-		pe.run({0xb9, 0xf5, 0xff, 0xff, 0xff}); // mov ecx, -11 - the standard output
-		pe.call_import(std_handle);
-		pe.run({0x48, 0x89, 0xc1});             // mov rcx, rax
-		pe.run({0x48, 0x8b, 0x54, 0x24, 0x30}); // mov rdx, [rsp+30h]
-		pe.run({0x48, 0x81, 0xc2});             // add rdx, <the low byte of DX>
-		pe.u32(CC_NATIVE_REGISTERS + 6);
-		pe.run({0x41, 0xb8, 0x01, 0x00, 0x00, 0x00});                   // mov r8d, 1
-		pe.run({0x4c, 0x8d, 0x4c, 0x24, 0x28});                         // lea r9, [rsp+28h] - bytes written
-		pe.run({0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00}); // mov qword [rsp+20h], 0
-		pe.call_import(write_file);
-		pe.run({0xeb});
-		to_end.push_back(pe.at());
-		pe.u8(0);
-
-		// A $-terminated string, a character at a time: the cursor lives on the
-		// stack because every register that would survive a call is the
-		// guest's.
-		const uint32_t string = pe.at();
-		pe.body[to_string] = uint8_t(string - to_string - 1);
-		pe.run({0x4c, 0x8b, 0x54, 0x24, 0x30}); // mov r10, [rsp+30h]
-		pe.run({0x41, 0x0f, 0xb7, 0x82});       // movzx eax, word [r10 + dx]
-		pe.u32(CC_NATIVE_REGISTERS + 6);
-		pe.run({0x49, 0x01, 0xc2});             // add r10, rax
-		pe.run({0x4c, 0x89, 0x54, 0x24, 0x38}); // mov [rsp+38h], r10
-
-		const uint32_t loop = pe.at();
-		pe.run({0x4c, 0x8b, 0x54, 0x24, 0x38}); // mov r10, [rsp+38h]
-		pe.run({0x41, 0x80, 0x3a, 0x24});       // cmp byte [r10], '$'
-		pe.run({0x74});
-		to_end.push_back(pe.at());
-		pe.u8(0);
-		pe.run({0xb9, 0xf5, 0xff, 0xff, 0xff}); // mov ecx, -11
-		pe.call_import(std_handle);
-		pe.run({0x48, 0x89, 0xc1});                                     // mov rcx, rax
-		pe.run({0x48, 0x8b, 0x54, 0x24, 0x38});                         // mov rdx, [rsp+38h]
-		pe.run({0x41, 0xb8, 0x01, 0x00, 0x00, 0x00});                   // mov r8d, 1
-		pe.run({0x4c, 0x8d, 0x4c, 0x24, 0x28});                         // lea r9, [rsp+28h]
-		pe.run({0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00}); // mov qword [rsp+20h], 0
-		pe.call_import(write_file);
-		pe.run({0x48, 0xff, 0x44, 0x24, 0x38}); // inc qword [rsp+38h]
-		pe.run({0xeb});
-		pe.u8(int(int8_t(int(loop) - int(pe.at()) - 1)));
-
-		// Terminate, which does not come back.
-		const uint32_t finish = pe.at();
-		pe.body[to_exit] = uint8_t(finish - to_exit - 1);
-		pe.run({0x4c, 0x8b, 0x54, 0x24, 0x30}); // mov r10, [rsp+30h]
-		pe.run({0x41, 0x0f, 0xb7, 0x8a});       // movzx ecx, word [r10 + ax]
-		pe.u32(CC_NATIVE_REGISTERS);
-		pe.run({0x81, 0xe1, 0xff, 0x00, 0x00, 0x00}); // and ecx, 255
-		pe.call_import(exit_process);
-
-		const uint32_t end = pe.at();
-		pe.body[not_dos] = uint8_t(end - not_dos - 1);
-		for (const uint32_t branch : to_end) pe.body[branch] = uint8_t(end - branch - 1);
-		pe.run({0x48, 0x83, 0xc4, 0x48}); // add rsp, 48h
-		pe.run({0xc3});                   // ret
-	}
-
-	bool write_executable(const std::vector<uint8_t>& image, const char* path)
-	{
-		if (image.size() > pe_writer::block_size) return false;
-
-		pe_writer pe;
-		pe.body.assign(image.begin(), image.end());
-		pe.body.resize(pe_writer::block_size, 0);
-
-		// The startup the loader enters: the block is the image itself, and the
-		// program's answer becomes the process's.
-		const uint32_t entry_rva = pe.rva();
-		pe.run({0x48, 0x83, 0xec, 0x28}); // sub rsp, 28h - alignment and shadow space
-		pe.run({0x48, 0xb9});             // mov rcx, <the block>
-		pe.u64(pe_writer::image_base + pe_writer::section_rva);
-		pe.run({0x48, 0xb8}); // mov rax, <the program's own entry>
-		pe.u64(pe_writer::image_base + pe_writer::section_rva);
-		pe.run({0xff, 0xd0});       // call rax
-		pe.run({0x0f, 0xb7, 0xc8}); // movzx ecx, ax
-		const uint32_t exit_call = pe.at();
-		pe.run({0xff, 0x15, 0x00, 0x00, 0x00, 0x00});
-		pe.run({0xcc}); // not reached
-
-		// The imports, laid out before the service routine so their slots are
-		// known while it is being written.
-		pe.align(8);
-		const uint32_t iat_rva = pe.rva();
-		const uint32_t iat_at = pe.at();
-		for (int i = 0; i < 4; ++i) pe.u64(0); // three imports and the terminator
-
-		const uint32_t std_handle = iat_rva;
-		const uint32_t write_file = iat_rva + 8;
-		const uint32_t exit_process = iat_rva + 16;
-
-		const uint32_t service_rva = pe.rva();
-		write_service(pe, std_handle, write_file, exit_process);
-		pe.calls.emplace_back(exit_call + 2, exit_process);
-
-		// The import directory, its lookup table and the names.
-		pe.align(8);
-		const uint32_t lookup_rva = pe.rva();
-		const uint32_t lookup_at = pe.at();
-		for (int i = 0; i < 4; ++i) pe.u64(0);
-
-		pe.align(4);
-		const uint32_t descriptors_rva = pe.rva();
-		const uint32_t descriptors_at = pe.at();
-		for (int i = 0; i < 10; ++i) pe.u32(0); // one descriptor and the terminator
-
-		const char* names[3] = {"GetStdHandle", "WriteFile", "ExitProcess"};
-		uint32_t name_rva[3] = {};
-		for (int i = 0; i < 3; ++i)
-		{
-			pe.align(2);
-			name_rva[i] = pe.rva();
-			pe.u16(0); // the hint
-			for (const char* c = names[i]; *c != 0; ++c) pe.u8(*c);
-			pe.u8(0);
-		}
-		const uint32_t library_rva = pe.rva();
-		for (const char* c = "KERNEL32.dll"; *c != 0; ++c) pe.u8(*c);
-		pe.u8(0);
-		pe.align(16);
-
-		for (int i = 0; i < 3; ++i)
-		{
-			pe.patch(iat_at + i * 8, name_rva[i]);
-			pe.patch(lookup_at + i * 8, name_rva[i]);
-		}
-		pe.patch(descriptors_at, lookup_rva);       // OriginalFirstThunk
-		pe.patch(descriptors_at + 12, library_rva); // Name
-		pe.patch(descriptors_at + 16, iat_rva);     // FirstThunk
-
-		// The program reaches the host the same way it does in process: through
-		// a function pointer at the top of its own block.
-		{
-			const uint64_t service = pe_writer::image_base + service_rva;
-			memcpy(&pe.body[CC_NATIVE_SERVICE], &service, sizeof(service));
-		}
-
-		// Every call into the import table is relative to the instruction after
-		// it, and both ends are inside the image.
-		for (const auto& call : pe.calls) pe.patch(call.first, call.second - (pe_writer::section_rva + call.first + 4));
-
-		const uint32_t file_alignment = 0x200;
-		const uint32_t headers = 0x200;
-		const uint32_t raw_size = (uint32_t(pe.body.size()) + file_alignment - 1) / file_alignment * file_alignment;
-		const uint32_t image_size = (pe_writer::section_rva + uint32_t(pe.body.size()) + 0xfff) / 0x1000 * 0x1000;
-
-		std::vector<uint8_t> file(headers, 0);
-		const auto put16 = [&](uint32_t at, int v)
-		{
-			file[at] = uint8_t(v & 0xff);
-			file[at + 1] = uint8_t((v >> 8) & 0xff);
-		};
-		const auto put32 = [&](uint32_t at, uint32_t v)
-		{
-			put16(at, int(v & 0xffff));
-			put16(at + 2, int((v >> 16) & 0xffff));
-		};
-		const auto put64 = [&](uint32_t at, uint64_t v)
-		{
-			put32(at, uint32_t(v));
-			put32(at + 4, uint32_t(v >> 32));
-		};
-
-		file[0] = 'M';
-		file[1] = 'Z';
-		put32(0x3c, 0x40); // where the real header is
-
-		uint32_t p = 0x40;
-		file[p] = 'P';
-		file[p + 1] = 'E';
-		p += 4;
-		put16(p, 0x8664);      // machine
-		put16(p + 2, 1);       // one section
-		put16(p + 16, 0xf0);   // the optional header's size
-		put16(p + 18, 0x0023); // executable, relocations stripped, large address aware
-		p += 20;
-
-		const uint32_t optional = p;
-		put16(optional, 0x20b);        // PE32+
-		put32(optional + 4, raw_size); // size of code
-		put32(optional + 16, entry_rva);
-		put32(optional + 20, pe_writer::section_rva); // base of code
-		put64(optional + 24, pe_writer::image_base);
-		put32(optional + 32, 0x1000); // section alignment
-		put32(optional + 36, file_alignment);
-		put16(optional + 40, 6); // the oldest Windows this asks for
-		put16(optional + 48, 6);
-		put32(optional + 56, image_size);
-		put32(optional + 60, headers);
-		put16(optional + 68, 3);        // a console program
-		put64(optional + 72, 0x100000); // stack reserve
-		put64(optional + 80, 0x1000);   // stack commit
-		put64(optional + 88, 0x100000); // heap reserve
-		put64(optional + 96, 0x1000);   // heap commit
-		put32(optional + 108, 16);      // how many directories follow
-
-		const uint32_t directories = optional + 112;
-		put32(directories + 8, descriptors_rva); // the import directory
-		put32(directories + 12, 40);
-		put32(directories + 96, iat_rva); // and the table it fills in
-		put32(directories + 100, 32);
-
-		const uint32_t section = optional + 0xf0;
-		memcpy(&file[section], ".text\0\0", 8);
-		put32(section + 8, uint32_t(pe.body.size())); // virtual size
-		put32(section + 12, pe_writer::section_rva);
-		put32(section + 16, raw_size);
-		put32(section + 20, headers);    // where it is in the file
-		put32(section + 36, 0xe0000060); // code and data, read, write, execute
-
-		file.insert(file.end(), pe.body.begin(), pe.body.end());
-		file.resize(headers + raw_size, 0);
-
-		FILE* out = nullptr;
-		if (fopen_s(&out, path, "wb") != 0 || out == nullptr) return false;
-		fwrite(file.data(), 1, file.size(), out);
-		fclose(out);
-		return true;
-	}
-
-	// Compiles for the machine this is running on and calls the result. The
-	// same source through the same front end and a different back end has to
-	// give the same answer the emulator gave, which is the only claim a second
-	// back end is really making.
-	int cc_native_command(const char* path, const std::vector<std::string>& includes,
-	                      const std::vector<std::string>& defines, bool dump)
-	{
-		cc_options options = default_options();
-		options.machine = cc_machine_x64;
-		std::vector<uint8_t> image;
-		if (!compile_file(path, includes, defines, image, false, options)) return 1;
-
-		if (dump)
-		{
-			for (size_t i = 0; i < image.size(); ++i) printf("%02X%s", image[i], (i + 1) % 16 == 0 ? "\n" : " ");
-			printf("\n");
-		}
-		fflush(stdout); // a fault in generated code takes the process, buffer and all
-
-		// The program's drive is the directory its source came from, which is
-		// where the emulated run would have put it too.
-		char directory[MAX_PATH] = {};
-		char name[MAX_PATH] = {};
-		split_path(path, directory, MAX_PATH, name, MAX_PATH);
-
-		win32_host host;
-		host.set_root(directory);
-
-		int answer = 0;
-		const LARGE_INTEGER started = now();
-		if (!run_native(image, host, answer))
-		{
-			printf("This build cannot run what it just compiled\n");
-			return 1;
-		}
-		printf("returned %d in %.3f ms\n", answer, milliseconds_since(started));
-		return 0;
-	}
-
-	// The same image, written out as something Windows will load itself.
-	int cc_exe_command(const char* path, const char* output, const std::vector<std::string>& includes,
-	                   const std::vector<std::string>& defines)
-	{
-		cc_options options = default_options();
-		options.machine = cc_machine_x64;
-		std::vector<uint8_t> image;
-		if (!compile_file(path, includes, defines, image, false, options)) return 1;
-
-		char target[MAX_PATH] = {};
-		if (output != nullptr) snprintf(target, sizeof(target), "%s", output);
-		else
-		{
-			snprintf(target, sizeof(target), "%s", path);
-			char* dot = strrchr(target, '.');
-			if (dot != nullptr) snprintf(dot, sizeof(target) - size_t(dot - target), ".exe");
-		}
-
-		if (!write_executable(image, target))
-		{
-			printf("Cannot write %s\n", target);
-			return 1;
-		}
-		printf("Wrote %s\n", target);
-		return 0;
-	}
-
 	int run_program(const char* path, int frames, bool show_screen, bool trace, bool show_state,
 	                const char* command_line, int trace_tail, const char* bmp_path, const char* wav_path,
 	                const char* keys, int key_delay)
 	{
-		const DWORD attributes = GetFileAttributesA(path);
-		const bool is_directory = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		std::error_code error;
+		const bool is_directory = std::filesystem::is_directory(path, error);
 
-		win32_host host;
+		folder_host host;
 		host.set_verbose(trace);
 		machine m;
 
@@ -3942,17 +3843,14 @@ namespace
 		const uint64_t instructions = s.cpu.instructions;
 		const uint64_t cycles = s.cycles;
 
-		LARGE_INTEGER frequency{}, start{}, now{};
-		QueryPerformanceFrequency(&frequency);
-		QueryPerformanceCounter(&start);
+		const moment start = now();
 
 		bench_pass pass;
 		do
 		{
 			m.exec(m.cycles_per_frame());
 			++pass.frames;
-			QueryPerformanceCounter(&now);
-			pass.seconds = double(now.QuadPart - start.QuadPart) / double(frequency.QuadPart);
+			pass.seconds = milliseconds_since(start) / 1000.0;
 		} while (pass.seconds < seconds && !m.exited());
 
 		pass.instructions = s.cpu.instructions - instructions;
@@ -3972,7 +3870,7 @@ namespace
 
 	int run_bench(const char* path, double seconds, int warmup, uint32_t cpu_hz, const char* command_line)
 	{
-		win32_host host;
+		folder_host host;
 		machine m;
 		char dos_path[160] = {};
 		if (!mount_and_load(path, host, m, command_line, dos_path, sizeof(dos_path))) return 1;
@@ -4016,13 +3914,10 @@ namespace
 	{
 		printf("demu - DOS program runner, debugger and test suite (libdos)\n\n"
 		       "  demu --test                       run the behavioural test suite\n"
-		       "  demu --cc <file.c> [-o out.com] [-I dir] [-D name=value]\n"
-		       "                                         compile C to a DOS program\n"
-		       "  demu --ccbench <file.c> [-I dir] [-D name=value]\n"
-		       "                                         compile, run, and report size and work\n"
-		       "  demu --ccnative <file.c> [--dump] compile for this machine and run it\n"
-		       "  demu --ccexe <file.c> [-o out.exe] [-I dir] [-D name=value]\n"
-		       "                                         compile to a Windows executable\n"
+		       "  demu --cc <file.c> [file.c ...] [options]\n"
+		       "                                    compile C to a DOS program with ddc\n"
+		       "  demu --ccbench <file.c> [file.c ...] [options]\n"
+		       "                                    compile, run, and report size and work\n"
 		       "  demu --info <file>                describe a DOS executable\n"
 		       "  demu --disasm <file> [count]      disassemble from the entry point\n"
 		       "  demu --run <file> [options]       run headlessly\n"
@@ -4043,13 +3938,14 @@ namespace
 		       "  --seconds <n>   wall clock per pass (default 3)\n"
 		       "  --warmup <n>    frames to run before measuring (default 300)\n"
 		       "  --cpu-hz <n>    emulated clock to measure at (default 8000000)\n\n"
-		       "Compiler options:\n"
-		       "  --inline <n>    how big a body may be, in tokens, to be copied to\n"
-		       "                  its call site rather than called (default 24)\n"
-		       "  --no-inline     never copy a body to its call site\n"
-		       "  --keep-unused   keep the functions nothing can reach\n"
+		       "Compiler options, for --cc and --ccbench:\n"
+		       "  -o <file>       where --cc writes the program (default the first source, .COM)\n"
+		       "  -I <dir>        look there for an #include\n"
+		       "  -D name[=value] define a macro\n"
+		       "  -O<n>           0 to 3; 2 unless given\n"
 		       "  --cpu <n>       8086 or 386; a 386 still produces a 16-bit .COM\n"
-		       "  --map           list what each function cost, largest first\n\n");
+		       "  --stack <bytes> the stack above the program, 256 to 61440 (default 2048)\n"
+		       "  --map           with --cc, list what each function cost, largest first\n\n");
 		runner_usage();
 		boot_usage();
 	}
@@ -4070,75 +3966,12 @@ int main(int argc, char** argv)
 	if (command[0] != '-' || command[1] != '-') return run_dos_program(argc - 1, argv + 1);
 
 	if (strcmp(command, "--test") == 0) return run_tests();
-	if (strcmp(command, "--cc") == 0 && argc > 2)
+	if (strcmp(command, "--cc") == 0 || strcmp(command, "--ccbench") == 0)
 	{
-		const char* output = nullptr;
-		std::vector<std::string> includes;
-		std::vector<std::string> defines;
-		cc_options options = default_options();
-		bool map = false;
-		for (int i = 3; i < argc; ++i)
-		{
-			if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) output = argv[++i];
-			else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) includes.emplace_back(argv[++i]);
-			else if (strcmp(argv[i], "-D") == 0 && i + 1 < argc) defines.emplace_back(argv[++i]);
-			else if (strcmp(argv[i], "--inline") == 0 && i + 1 < argc) options.inline_limit = atoi(argv[++i]);
-			else if (strcmp(argv[i], "--no-inline") == 0) options.inline_limit = 0;
-			else if (strcmp(argv[i], "--keep-unused") == 0) options.drop_unreachable = false;
-			else if (strcmp(argv[i], "--map") == 0) map = true;
-			else if (strcmp(argv[i], "--cpu") == 0 && i + 1 < argc)
-				options.cpu = atoi(argv[++i]) >= 386 ? cc_cpu_i80386 : cc_cpu_i8086;
-			else if (strncmp(argv[i], "-D", 2) == 0) defines.emplace_back(argv[i] + 2);
-			else if (strncmp(argv[i], "-I", 2) == 0) includes.emplace_back(argv[i] + 2);
-		}
-		return compile_command(argv[2], output, includes, defines, options, map);
-	}
-	if (strcmp(command, "--ccbench") == 0 && argc > 2)
-	{
-		std::vector<std::string> includes;
-		std::vector<std::string> defines;
-		cc_options options = default_options();
-		for (int i = 3; i < argc; ++i)
-		{
-			if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) includes.emplace_back(argv[++i]);
-			else if (strcmp(argv[i], "-D") == 0 && i + 1 < argc) defines.emplace_back(argv[++i]);
-			else if (strcmp(argv[i], "--inline") == 0 && i + 1 < argc) options.inline_limit = atoi(argv[++i]);
-			else if (strcmp(argv[i], "--no-inline") == 0) options.inline_limit = 0;
-			else if (strcmp(argv[i], "--keep-unused") == 0) options.drop_unreachable = false;
-			else if (strcmp(argv[i], "--cpu") == 0 && i + 1 < argc)
-				options.cpu = atoi(argv[++i]) >= 386 ? cc_cpu_i80386 : cc_cpu_i8086;
-			else if (strncmp(argv[i], "-D", 2) == 0) defines.emplace_back(argv[i] + 2);
-			else if (strncmp(argv[i], "-I", 2) == 0) includes.emplace_back(argv[i] + 2);
-		}
-		return cc_bench_command(argv[2], includes, defines, options);
-	}
-	if (strcmp(command, "--ccnative") == 0 && argc > 2)
-	{
-		std::vector<std::string> includes;
-		std::vector<std::string> defines;
-		bool dump = false;
-		for (int i = 3; i < argc; ++i)
-		{
-			if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) includes.emplace_back(argv[++i]);
-			else if (strcmp(argv[i], "-D") == 0 && i + 1 < argc) defines.emplace_back(argv[++i]);
-			else if (strcmp(argv[i], "--dump") == 0) dump = true;
-		}
-		return cc_native_command(argv[2], includes, defines, dump);
-	}
-	if (strcmp(command, "--ccexe") == 0 && argc > 2)
-	{
-		const char* output = nullptr;
-		std::vector<std::string> includes;
-		std::vector<std::string> defines;
-		for (int i = 3; i < argc; ++i)
-		{
-			if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) output = argv[++i];
-			else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) includes.emplace_back(argv[++i]);
-			else if (strcmp(argv[i], "-D") == 0 && i + 1 < argc) defines.emplace_back(argv[++i]);
-			else if (strncmp(argv[i], "-D", 2) == 0) defines.emplace_back(argv[i] + 2);
-			else if (strncmp(argv[i], "-I", 2) == 0) includes.emplace_back(argv[i] + 2);
-		}
-		return cc_exe_command(argv[2], output, includes, defines);
+		const bool writes = strcmp(command, "--cc") == 0;
+		compile_request request;
+		if (!parse_compile_request(argc, argv, writes, request)) return 1;
+		return writes ? compile_command(request) : compile_bench_command(request);
 	}
 	if (strcmp(command, "--info") == 0 && argc > 2) return show_info(argv[2]);
 	if (strcmp(command, "--disasm") == 0 && argc > 2) return disassemble_file(argv[2], argc > 3 ? atoi(argv[3]) : 32);

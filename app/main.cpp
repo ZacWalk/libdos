@@ -1,9 +1,10 @@
 // dui by Zac Walker, built on libdesktop's four-library application layer
 //
-// Runs the emulator in a ui::shell, which brings the window, the menu bar and
-// the keys; the screen is a surface element, and the frame loop is dui's own,
-// paced by the audio stream. The emulator itself never sees a window, and
-// nothing here names an operating system.
+// Runs the emulator in a ui::shell, which brings the window, the menu bar, the
+// keys and the loop that steps the machine a frame at a time - by the audio
+// stream's clock while the sound is on. The screen is a surface element. The
+// emulator itself never sees a window, and nothing here names an operating
+// system.
 
 #include "libdesktop/core.h"
 #include "libdesktop/platform.h"
@@ -13,7 +14,7 @@
 #include "libdesktop/ui/test_support.h"
 
 // The host's handles stay in its implementation, shared with the CLI.
-#include "../host/host-win32.h"
+#include "../host/folder-host.h"
 
 #include "../src/machine.h"
 #include "../src/sound.h"
@@ -22,7 +23,7 @@
 #include <array>
 #include <format>
 #include <memory>
-#include <thread>
+#include <optional>
 #include <vector>
 
 namespace
@@ -31,14 +32,16 @@ namespace
 	constexpr int audio_blocks = 4;
 	constexpr int samples_per_frame = sound_sample_rate / frames_per_second;
 
-	ui::frame_ptr g_frame;
+	// The shell, from start to stop, for what the menus and a drop do to its
+	// loop: pausing it, and pacing it by the sound.
+	ui::shell* g_app = nullptr;
+	ui::window_frame_ptr g_frame;
 	std::shared_ptr<ui::surface_element> g_screen;
 	std::unique_ptr<machine> g_emulator;
-	std::unique_ptr<win32_host> g_host;
+	std::unique_ptr<folder_host> g_host;
 	platform::audio_stream_ptr g_audio;
 	std::array<int16_t, samples_per_frame> g_audio_block = {};
 
-	bool g_paused = false;
 	bool g_sound_on = true;
 
 	// What the machine has been told is held down. A key let go while another
@@ -84,7 +87,7 @@ namespace
 	void release_all_keys();
 	void report(std::string_view message);
 	void update_title();
-	void open_path(const core::file_path& path);
+	std::string open_path(const core::file_path& path);
 	void toggle_pause();
 	void toggle_sound();
 	std::vector<ui::command_ptr> build_menus();
@@ -101,20 +104,17 @@ namespace
 		ui::element_ptr make_content() override;
 		bool start(std::string_view command_line) override;
 		int main_loop() override;
+		void step(double seconds) override;
 		void present() override;
 		bool key(char32_t key, platform::key_state keys) override;
 		bool key_up(char32_t key, platform::key_state keys) override;
 		void stop() override;
 
 		void on_window_paint(render::draw_context& dc) override;
-		void on_mouse_move(core::pointi loc, bool is_tracking) override;
-		void on_mouse_left_button_down(core::pointi loc, platform::key_state keys) override;
-		void on_mouse_left_button_up(core::pointi loc, platform::key_state keys) override;
-		void on_mouse_middle_button_down(core::pointi loc, platform::key_state keys) override;
-		void on_mouse_middle_button_up(core::pointi loc, platform::key_state keys) override;
-		void on_mouse_right_button_down(core::pointi loc, platform::key_state keys) override;
-		void on_mouse_right_button_up(core::pointi loc, platform::key_state keys) override;
-		void on_mouse_left_button_double_click(core::pointi, platform::key_state) override {}
+		void on_pointer_move(const platform::pointer_event& e) override;
+		void on_pointer_down(const platform::pointer_event& e) override;
+		void on_pointer_up(const platform::pointer_event& e) override;
+		void on_double_click(const platform::pointer_event& /*e*/) override {}
 		void focus_changed(bool has_focus, const ui::control_ptr& child) override;
 		void activate(bool active) override;
 
@@ -123,13 +123,19 @@ namespace
 		platform::drop_effect drag_drop(platform::clipboard_data& data, platform::key_state keys,
 		                                core::pointi loc) override;
 
+		std::vector<ui::agent_command> agent_commands() override;
+		std::string agent_view(core::json::writer& json, size_t listed) override;
+
 	private:
 		static ui::shell_options make_options();
 		static machine_key translate_key(char32_t key);
 		static std::vector<std::string> command_line_args(std::string_view command_line);
+		void add_agent_tools(ui::agent_host& host);
 		bool screen_point(core::pointi loc, int& x, int& y) const;
-		int run();
 		int run_offscreen();
+
+		// Steps since the title last caught up with the program and the mode.
+		int _title_steps = 0;
 	};
 
 	std::string unquote(std::string_view value)
@@ -143,10 +149,13 @@ namespace
 		return std::string(value);
 	}
 
+	// Split at white space alone: a path may hold a comma, and so does -mcp-allow's
+	// list of tiers.
 	std::vector<std::string> dui_app::command_line_args(const std::string_view command_line)
 	{
 		std::vector<std::string> result;
-		for (const auto part : core::split(command_line, true)) result.emplace_back(unquote(part));
+		for (const auto part : core::split(command_line, true, core::is_white_space))
+			result.emplace_back(unquote(part));
 		return result;
 	}
 
@@ -180,7 +189,7 @@ namespace
 		const int last_y = std::min(g_client.cy, layout.y + layout.height * layout.scale_y);
 
 		if (!g_picture) g_picture = std::make_shared<core::surface>();
-		g_picture->alloc({last_x - first_x, last_y - first_y}, core::texture_format::RGB);
+		g_picture->alloc({last_x - first_x, last_y - first_y}, core::pixel_format::bgrx8);
 
 		g_columns.clear();
 		for (int dx = first_x; dx < last_x; ++dx) g_columns.push_back((dx - layout.x) / layout.scale_x);
@@ -260,45 +269,38 @@ namespace
 	// The pointer over the screen is the machine's alone, so none of it goes to
 	// the shell's element host: the content has no controller for it to find,
 	// and a press or a double click that finds none paints the whole window again.
-	void dui_app::on_mouse_move(const core::pointi loc, bool)
+	void dui_app::on_pointer_move(const platform::pointer_event& e)
 	{
 		if (!g_emulator) return;
 		int x = 0, y = 0;
-		screen_point(loc, x, y);
+		screen_point(e.loc, x, y);
 		g_emulator->mouse_move(x, y);
 	}
 
-	void dui_app::on_mouse_left_button_down(const core::pointi loc, platform::key_state)
+	// The driver's buttons are the left, the right and the middle, in that
+	// order; the side buttons are none of them.
+	std::optional<int> driver_button(const platform::pointer_button button)
 	{
+		switch (button)
+		{
+		case platform::pointer_button::left: return 0;
+		case platform::pointer_button::right: return 1;
+		case platform::pointer_button::middle: return 2;
+		default: return std::nullopt;
+		}
+	}
+
+	void dui_app::on_pointer_down(const platform::pointer_event& e)
+	{
+		const auto button = driver_button(e.button);
 		int x = 0, y = 0;
-		if (screen_point(loc, x, y) && g_emulator) g_emulator->mouse_button(0, true);
+		if (button && screen_point(e.loc, x, y) && g_emulator) g_emulator->mouse_button(*button, true);
 	}
 
-	void dui_app::on_mouse_left_button_up(const core::pointi, platform::key_state)
+	void dui_app::on_pointer_up(const platform::pointer_event& e)
 	{
-		if (g_emulator) g_emulator->mouse_button(0, false);
-	}
-
-	void dui_app::on_mouse_middle_button_down(const core::pointi loc, platform::key_state)
-	{
-		int x = 0, y = 0;
-		if (screen_point(loc, x, y) && g_emulator) g_emulator->mouse_button(2, true);
-	}
-
-	void dui_app::on_mouse_middle_button_up(const core::pointi, platform::key_state)
-	{
-		if (g_emulator) g_emulator->mouse_button(2, false);
-	}
-
-	void dui_app::on_mouse_right_button_down(const core::pointi loc, platform::key_state)
-	{
-		int x = 0, y = 0;
-		if (screen_point(loc, x, y) && g_emulator) g_emulator->mouse_button(1, true);
-	}
-
-	void dui_app::on_mouse_right_button_up(const core::pointi, platform::key_state)
-	{
-		if (g_emulator) g_emulator->mouse_button(1, false);
+		const auto button = driver_button(e.button);
+		if (button && g_emulator) g_emulator->mouse_button(*button, false);
 	}
 
 	void dui_app::focus_changed(const bool has_focus, const ui::control_ptr& child)
@@ -321,86 +323,95 @@ namespace
 	platform::drop_effect dui_app::drag_drop(platform::clipboard_data& data, platform::key_state, core::pointi)
 	{
 		if (!data.has_drop_files()) return platform::drop_effect::none;
-		open_path(data.first_path());
+		report(open_path(data.first_path()));
 		return platform::drop_effect::link;
 	}
 
+	// The frames keep the device's time from now: one whenever the stream has
+	// room for its sound, so the queue neither runs dry nor overflows as the
+	// wall clock drifts from the device's.
 	void start_audio()
 	{
 		if (g_audio || !g_emulator || !platform::sound_init()) return;
 
 		g_audio = platform::create_audio_stream(sound_sample_rate, 1, audio_blocks);
-		if (g_audio) g_emulator->set_audio_enabled(true);
+		if (!g_audio) return;
+		g_emulator->set_audio_enabled(true);
+		g_app->pace_by(g_audio);
 	}
 
+	// The wall clock paces the frames again.
 	void stop_audio()
 	{
 		if (g_audio)
 		{
+			g_app->pace_by(nullptr);
 			g_audio->stop();
 			g_audio.reset();
 		}
 		if (g_emulator) g_emulator->set_audio_enabled(false);
 	}
 
-	// Submits one frame of audio. The device consumes at a fixed rate, so
-	// waiting for room in the queue is what paces emulation to real time.
+	// Submits one frame of audio. A stream that refuses the frame it said it
+	// had room for is let go of, and the machine runs on by the wall clock,
+	// silent.
 	void submit_audio()
 	{
 		if (!g_audio || !g_audio->can_write() || !g_emulator) return;
 		g_emulator->generate_audio(g_audio_block.data(), samples_per_frame);
-		g_audio->write(g_audio_block);
+		if (!g_audio->write(g_audio_block)) stop_audio();
 	}
 
+	// What could not be done, where something could not.
 	void report(const std::string_view message)
 	{
+		if (message.empty()) return;
 		platform::message_box(nullptr, message, "dui",
 		                      {platform::message_box_buttons::ok, platform::message_box_icon::warning});
 	}
 
-	// Mounts a folder as the emulated drive and brings the shell up in it.
-	bool mount(const core::folder_path& directory)
+	// Mounts a folder as the emulated drive and brings the shell up in it. Why
+	// not, where it cannot.
+	std::string mount(const core::folder_path& directory)
 	{
-		if (!g_host) return false;
+		if (!g_host) return "There is no emulated drive yet.";
 		const auto absolute = platform::canonical_path(directory);
 		const auto path = std::string(absolute.text().sv());
-		if (!g_host->set_root(path.c_str()))
-		{
-			report("Cannot use that folder as the emulated drive.");
-			return false;
-		}
+		if (!g_host->set_root(path.c_str())) return "Cannot use that folder as the emulated drive.";
 
 		stop_audio();
 		g_emulator->start_shell();
 		if (g_sound_on) start_audio();
-		g_paused = false;
+		g_app->pause(false);
 		update_title();
-		return true;
+		return {};
 	}
 
-	// Accepts either a program or a folder, which is what a drop can be.
-	void open_path(const core::file_path& path)
+	// Accepts either a program or a folder, which is what a drop can be. Why
+	// not, where it cannot.
+	std::string open_path(const core::file_path& path)
 	{
 		if (platform::is_directory(path))
 		{
 			// file_path treats a directory without a trailing separator as a
 			// final component; rebuild the complete spelling to avoid mounting
 			// its parent.
-			mount(core::folder_path(path.str()));
-			return;
+			return mount(core::folder_path(path.str()));
 		}
 
-		if (!platform::exists(path))
-		{
-			report("Cannot open that path.");
-			return;
-		}
+		if (!platform::exists(path)) return "Cannot open that path.";
+
+		// Refused before the folder is mounted, which would end whatever is running.
+		const auto extension = path.extension();
+		if (core::icmp(extension, ".exe") != 0 && core::icmp(extension, ".com") != 0)
+			return "That file is not a DOS program.";
 
 		const auto folder = path.folder();
-		if (!mount(folder.is_empty() ? platform::current_directory() : folder)) return;
+		if (auto why = mount(folder.is_empty() ? platform::current_directory() : folder); !why.empty()) return why;
 		const auto program = std::string(path.name().sv());
-		if (!g_emulator->run_program(program.c_str(), "")) report("That file is not a DOS program.");
+		const bool ran = g_emulator->run_program(program.c_str(), "");
 		update_title();
+		return ran ? std::string() : std::string("That file is not a DOS program.");
 	}
 
 	void open_program()
@@ -410,18 +421,19 @@ namespace
 			{"All files", "*.*"},
 		};
 		std::vector<core::file_path> paths;
-		if (platform::prompt_for_open_paths(nullptr, paths, filters, false) && !paths.empty()) open_path(paths.front());
+		if (platform::prompt_for_open_paths(nullptr, paths, filters, false) && !paths.empty())
+			report(open_path(paths.front()));
 	}
 
 	void open_folder()
 	{
 		core::folder_path folder;
-		if (platform::browse_for_folder(nullptr, folder)) mount(folder);
+		if (platform::browse_for_folder(nullptr, folder)) report(mount(folder));
 	}
 
 	void toggle_pause()
 	{
-		g_paused = !g_paused;
+		g_app->pause(!g_app->paused());
 		update_title();
 	}
 
@@ -432,70 +444,63 @@ namespace
 		else stop_audio();
 	}
 
-	ui::command_ptr make_command(std::string_view text, std::function<void()> invoke = {}, char32_t key = 0,
-	                             uint32_t key_state = 0, bool checkable = false, bool checked = false)
+	// The id names the command to an agent's command_run, whatever its text says: its menu's path, file_open_program.
+	ui::command_ptr make_command(std::string_view id, std::string_view text, std::function<void()> invoke = {},
+	                             char32_t key = 0, uint32_t key_state = 0, bool checkable = false, bool checked = false)
 	{
 		auto command = std::make_shared<ui::command>();
+		command->id = id;
 		command->text = text;
 		command->invoke = std::move(invoke);
 		command->checkable = checkable;
 		command->checked = checked;
-		if (key != 0)
-		{
-			command->kba.push_back({key, key_state});
-			command->keyboard_accelerator_text = platform::format_keyboard_accelerator(command->kba);
-		}
+		if (key != 0) command->accelerators.push_back({key, key_state});
 		return command;
 	}
 
 	// Child menus are built when opened, so checked state is current.
 	std::vector<ui::command_ptr> build_menus()
 	{
-		auto file = make_command("&File");
+		auto file = make_command("file", "&File");
 		file->menu = []
 		{
 			std::vector<ui::command_ptr> children;
-			children.push_back(
-				make_command("&Open Program...", open_program, 'O', platform::keyboard_accelerator_t::control));
-			children.push_back(make_command("Open &Folder...", open_folder));
-			children.push_back(std::make_shared<ui::command>());
-			children.push_back(make_command("E&xit", []
+			children.push_back(make_command("file_open_program", "&Open Program...", open_program, 'O',
+			                                platform::keyboard_accelerator_t::control));
+			children.push_back(make_command("file_open_folder", "Open &Folder...", open_folder));
+			children.push_back(nullptr);
+			children.push_back(make_command("file_exit", "E&xit", []
 			{
 				if (g_frame) g_frame->close();
 			}));
 			return children;
 		};
 
-		auto machine_menu = make_command("&Machine");
+		// What the emulated PC does, and whether its speaker and AdLib are heard.
+		auto machine_menu = make_command("machine", "&Machine");
 		machine_menu->menu = []
 		{
 			std::vector<ui::command_ptr> children;
-			children.push_back(make_command("&Reset", []
+			children.push_back(make_command("machine_reset", "&Reset", []
 			{
 				if (!g_emulator) return;
 				// Back to a prompt the user can see and type at, as opening a
 				// folder does: a paused machine would keep showing the old
 				// picture under a title that says command prompt.
 				g_emulator->start_shell();
-				g_paused = false;
+				g_app->pause(false);
 				update_title();
 			}, 'R', platform::keyboard_accelerator_t::control));
-			children.push_back(make_command("&Pause", toggle_pause, platform::keys::F9, 0, true, g_paused));
+			children.push_back(
+				make_command("machine_pause", "&Pause", toggle_pause, platform::keys::F9, 0, true, g_app->paused()));
+			children.push_back(nullptr);
+			children.push_back(make_command("machine_sound", "&Sound", toggle_sound, 0, 0, true, g_sound_on));
 			return children;
 		};
-
-		auto view = make_command("&View");
-		view->menu = []
-		{
-			return std::vector<ui::command_ptr>{
-				make_command("&Sound", toggle_sound, 0, 0, true, g_sound_on),
-			};
-		};
-
-		auto help = make_command("&Help");
+		auto help = make_command("help", "&Help");
 		help->menu = []
 		{
-			return std::vector<ui::command_ptr>{make_command("&About dui", []
+			return std::vector<ui::command_ptr>{make_command("help_about_dui", "&About dui", []
 			{
 				platform::message_box(
 					nullptr,
@@ -506,19 +511,22 @@ namespace
 			})};
 		};
 
-		return {std::move(file), std::move(machine_menu), std::move(view), std::move(help)};
+		return {std::move(file), std::move(machine_menu), std::move(help)};
+	}
+
+	// What the title and an agent's view say is running: the program, or the prompt.
+	const char* running(const machine_state& s)
+	{
+		if (s.shell.program[0] != 0) return s.shell.program;
+		return s.shell.active ? "command prompt" : "no program";
 	}
 
 	void update_title()
 	{
 		if (!g_frame || !g_emulator) return;
 		const machine_state& s = g_emulator->state();
-		const char* what = "no program";
-		if (s.shell.program[0] != 0) what = s.shell.program;
-		else if (s.shell.active) what = "command prompt";
-
-		g_frame->window_text(std::format("dui - {} - mode {:02X}h {}x{}{}", what, s.vga.mode, s.vga.width, s.vga.height,
-		                                 g_paused ? " - paused" : ""));
+		g_frame->title(std::format("dui - {} - mode {:02X}h {}x{}{}", running(s), s.vga.mode, s.vga.width, s.vga.height,
+		                           g_app->paused() ? " - paused" : ""));
 	}
 
 	machine_key dui_app::translate_key(const char32_t key)
@@ -620,12 +628,75 @@ namespace
 			if (g_keys_down[i]) release_key(machine_key(i));
 	}
 
+	// What an agent's session adds to the generic tools: opening a program or a
+	// folder, which no file picker does in a session.
+	void dui_app::add_agent_tools(ui::agent_host& host)
+	{
+		core::mcp::tool open;
+		open.name = "dos_open";
+		open.title = "Open a DOS program or folder";
+		open.description = "Mounts a folder as drive C: and brings up the prompt in it, or mounts a program's folder "
+						   "and runs the program, as dropping it on the window does.";
+		open.input_schema =
+			R"({"type":"object","properties":{"path":{"type":"string","description":"The full path of a .exe, a .com or a folder"}},"required":["path"],"additionalProperties":false})";
+		open.handler = [](const core::mcp::call_ptr& call)
+		{
+			const auto path = call->text("path");
+			const auto why = open_path(core::file_path(path));
+			call->finish(why.empty() ? core::mcp::tool_result::text(std::format("Opened {}", path))
+			                         : core::mcp::tool_result::error(why));
+		};
+		host.add(std::move(open), ui::agent_tier::write, true);
+	}
+
+	// Exit would end the session, so it is the watching user's alone.
+	std::vector<ui::agent_command> dui_app::agent_commands()
+	{
+		auto commands = shell::agent_commands();
+		for (auto& c : commands)
+		{
+			if (c.name != "file_exit") continue;
+			c.need = ui::agent_tier::refused;
+			c.why = "ends the session: close the session's input instead";
+			c.user_may_run = true;
+		}
+		return commands;
+	}
+
+	// What ui_state and the tools that act say the window shows: what the title
+	// says, the folder that is drive C:, whether it is heard, and in a text mode
+	// the screen's text, which ui_state reads out too.
+	std::string dui_app::agent_view(core::json::writer& json, const size_t listed)
+	{
+		if (!g_emulator) return {};
+		const machine_state& s = g_emulator->state();
+		const bool paused = g_app && g_app->paused();
+		json.text("program", s.shell.program).boolean("prompt", s.shell.active && !s.shell.program_running);
+		json.text("mode", std::format("{:02X}h", s.vga.mode)).integer("width", s.vga.width);
+		json.integer("height", s.vga.height).boolean("paused", paused).boolean("sound", g_sound_on);
+		json.text("drive", g_host ? g_host->root() : "");
+
+		auto text = std::format("{} in mode {:02X}h, {}x{}{}{}", running(s), s.vga.mode, s.vga.width, s.vga.height,
+		                        paused ? ", paused" : "", g_sound_on ? ", sound on" : "");
+		if (s.vga.render_mode == vga_render_mode::text)
+		{
+			std::string screen(size_t(s.vga.text_rows) * (size_t(s.vga.text_columns) + 1) + 1, '\0');
+			screen.resize(size_t(g_emulator->text_screen(screen.data(), int(screen.size()))));
+			while (!screen.empty() && screen.back() == '\n') screen.pop_back();
+			json.text("screen", screen);
+			if (listed > 0) text += ". The screen:\n" + screen;
+		}
+		return text;
+	}
+
 	bool dui_app::parse_command_line(const std::string_view command_line)
 	{
 		g_headless = false;
 		g_target.clear();
+		ui::agent_command_line agent_switches;
 		for (const auto& arg : command_line_args(command_line))
 		{
+			if (agent_switches.read(arg)) continue;
 			if (core::icmp(arg, "-test") == 0 || core::icmp(arg, "/test") == 0) g_headless = true;
 			else if (g_target.empty()) g_target = arg;
 		}
@@ -633,7 +704,11 @@ namespace
 		// -test is an offscreen GUI run, not platform::run's console branch:
 		// the shell still has to make the window and exercise its paint path.
 		initial_options().offscreen = g_headless;
-		return false;
+		// -mcp serves the window to an agent, out of sight unless -mcp-ui:visible
+		// asks for it, and -tool: calls one of its tools.
+		const auto console = serve_agent(command_line);
+		if (agent()) add_agent_tools(*agent());
+		return console;
 	}
 
 	ui::shell_options dui_app::make_options()
@@ -644,8 +719,9 @@ namespace
 		options.minimum_client = {};
 		options.gpu = true;
 		options.accepts_drops = true;
-		// Realtime, so a held key never repeats a menu command. The frames are
-		// paced by main_loop, at this rate when the sound is off.
+		// Realtime: the shell steps a frame at this rate - or, with the sound
+		// on, whenever the stream has room for one - and a held key never
+		// repeats a menu command.
 		options.steps_per_second = frames_per_second;
 		// A program's music plays on while the window is minimized.
 		options.run_minimized = true;
@@ -667,25 +743,22 @@ namespace
 
 	bool dui_app::start(std::string_view)
 	{
-		g_frame = frame();
-		g_paused = false;
-		g_sound_on = !g_headless;
+		g_app = this;
+		g_frame = window();
+		// A window nobody sees is not heard either: a self-check is over in a
+		// moment, and an agent's session out of sight turns the sound on through
+		// Machine > Sound if it wants it.
+		g_sound_on = !options().offscreen;
 		g_client = {};
 		g_layout = {};
 		g_picture.reset();
 		g_keys_down.fill(false);
 
 		g_emulator = std::make_unique<machine>();
-		g_host = std::make_unique<win32_host>();
+		g_host = std::make_unique<folder_host>();
 		g_emulator->set_host(g_host.get());
 
-		// A self-check is over in a moment; opening the sound device would only add
-		// a second of silence to it.
-		if (g_headless)
-		{
-			platform::attach_console();
-			g_sound_on = false;
-		}
+		if (g_headless) platform::attach_console();
 
 		// A program or a folder on the command line, or the current directory so
 		// the user can look around from the prompt before starting anything - which
@@ -693,77 +766,39 @@ namespace
 		// blank window that ignores the keyboard.
 		if (g_target.empty())
 		{
-			mount(platform::current_directory());
+			report(mount(platform::current_directory()));
 		}
 		else
 		{
-			open_path(command_line_path(g_target));
-			if (g_host->root()[0] == 0) mount(platform::current_directory());
+			report(open_path(command_line_path(g_target)));
+			if (g_host->root()[0] == 0) report(mount(platform::current_directory()));
 		}
 		return true;
 	}
 
-	int dui_app::run()
+	// One frame of the machine, and its sound to the stream; the title catches
+	// up with the program and the mode every 30.
+	void dui_app::step(double)
 	{
-		constexpr double period = 1.0 / frames_per_second;
-		double last = platform::monotonic_seconds();
-		int title_counter = 0;
+		// EXIT at the prompt is the only thing that ends the session; a
+		// program terminating just returns to the shell. Once it has ended,
+		// the steps left before the window goes run nothing.
+		if (!g_emulator || g_emulator->exited()) return;
 
-		while (platform::pump_events())
+		g_emulator->exec(g_emulator->cycles_per_frame());
+		submit_audio();
+
+		if (g_emulator->exited())
 		{
-			if (!g_emulator) break;
-
-			// EXIT at the prompt is the only thing that ends the session; a
-			// program terminating just returns to the shell.
-			if (g_emulator->exited())
-			{
-				if (g_frame) g_frame->close();
-				continue;
-			}
-
-			if (g_paused)
-			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(16));
-				continue;
-			}
-
-			// With sound on, waiting for room in the audio queue paces emulation
-			// to exactly real time; without it, the wall clock does.
-			if (g_audio)
-			{
-				if (!g_audio->can_write())
-				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-					continue;
-				}
-			}
-			else
-			{
-				// A fixed step, not "one frame since we last finished": resetting
-				// the reference to the actual time accumulates sleep granularity.
-				const double now = platform::monotonic_seconds();
-				if (now - last < period)
-				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-					continue;
-				}
-				last += period;
-				if (now - last > period * 4) last = now;
-			}
-
-			g_emulator->exec(g_emulator->cycles_per_frame());
-			submit_audio();
-			// A minimized window shows nothing; the paint that restores it
-			// composes the frame of the moment.
-			if (!is_minimized()) present();
-
-			if (++title_counter >= 30)
-			{
-				title_counter = 0;
-				update_title();
-			}
+			if (g_frame) g_frame->close();
+			return;
 		}
-		return 0;
+
+		if (++_title_steps >= 30)
+		{
+			_title_steps = 0;
+			update_title();
+		}
 	}
 
 	bool lit_surface(const core::const_surface_ptr& surface)
@@ -783,7 +818,6 @@ namespace
 		constexpr int frames = 120;
 		int failures = 0;
 		int checks = 0;
-		int rendered = 0;
 
 		auto check = [&](const bool ok, const char* what)
 		{
@@ -792,13 +826,7 @@ namespace
 			platform::write_stdout(std::format("{}: {}\n", ok ? "PASS" : "FAIL", what));
 		};
 
-		for (int i = 0; i < frames; ++i)
-		{
-			if (!platform::pump_events()) break;
-			g_emulator->exec(g_emulator->cycles_per_frame());
-			present();
-			++rendered;
-		}
+		const int rendered = run_steps(frames);
 
 		check(rendered == frames, "the offscreen run completes every emulated frame");
 		check(g_client.cx > 0 && g_client.cy > 0, "the content reported a client area");
@@ -814,7 +842,7 @@ namespace
 
 		// A repaint has to draw the picture through the render context: a
 		// present outside the paint path would be lost on the next repaint.
-		g_screen->dispatch_event({ui::element_event_type::free_graphics_resources});
+		g_screen->dispatch_event({ui::element_event_type::free_graphics_resources, nullptr});
 		ui::test::recording_draw_context dc;
 		on_window_paint(dc);
 		const auto drawn = dc.textures.empty() ? ui::test::recording_draw_context::texture_draw{} : dc.textures.back();
@@ -841,12 +869,24 @@ namespace
 		focus_changed(false, nullptr);
 		key_down('A', {});
 		key_up('A', {});
-		for (int i = 0; i < 10; ++i) g_emulator->exec(g_emulator->cycles_per_frame());
+		run_steps(10);
 		char screen[4096] = {};
 		g_emulator->text_screen(screen, sizeof(screen));
 		check(std::string_view(screen).find(">a") != std::string_view::npos,
 		      "a key held when the window loses the focus is let go");
 		check(!g_keys_down[size_t(machine_key::a)], "a key's release reaches the machine");
+
+		// A dropped file that is not a DOS program is refused before its folder
+		// would be mounted, which brings up a new prompt over what was running.
+		const auto not_a_program = platform::temp_file(".txt");
+		platform::open_file(not_a_program, platform::file_open_mode::create);
+		const std::string drive = g_host->root();
+		const auto refused = open_path(not_a_program);
+		platform::delete_file(not_a_program);
+		g_emulator->text_screen(screen, sizeof(screen));
+		check(!refused.empty() && drive == g_host->root() &&
+		          std::string_view(screen).find(">a") != std::string_view::npos,
+		      "a file that is not a DOS program leaves the machine alone");
 
 		// A program sees a button held until its release arrives, and the
 		// middle button is the driver's third.
@@ -855,11 +895,11 @@ namespace
 			return g_emulator->state().bios.mouse.buttons;
 		};
 		const core::pointi click{content.left + 1, content.top + 1};
-		on_mouse_right_button_down(click, {});
-		on_mouse_middle_button_down(click, {});
+		on_pointer_down({.loc = click, .button = platform::pointer_button::right, .keys = {}});
+		on_pointer_down({.loc = click, .button = platform::pointer_button::middle, .keys = {}});
 		check(buttons() == 6, "the right and middle buttons reach the machine");
-		on_mouse_right_button_up(click, {});
-		on_mouse_middle_button_up(click, {});
+		on_pointer_up({.loc = click, .button = platform::pointer_button::right, .keys = {}});
+		on_pointer_up({.loc = click, .button = platform::pointer_button::middle, .keys = {}});
 		check(buttons() == 0, "the right and middle buttons are let go");
 
 		// The close box and Alt+F4 end the session through the frame.
@@ -891,12 +931,10 @@ namespace
 		return shell::key_up(key, keys);
 	}
 
-	// dui keeps its own loop rather than the shell's fixed step. With sound on, a
-	// frame is due when the audio device has room for one - the device's clock,
-	// which a wall-clock step drifts from until the queue runs dry or overflows.
+	// The shell's loop runs the frames; -test runs the offscreen self-check.
 	int dui_app::main_loop()
 	{
-		return g_headless ? run_offscreen() : run();
+		return g_headless ? run_offscreen() : shell::main_loop();
 	}
 
 	// The screen's texture and the frame must not outlive the renderer, which
@@ -910,6 +948,7 @@ namespace
 		g_frame.reset();
 		g_emulator.reset();
 		g_host.reset();
+		g_app = nullptr;
 	}
 
 	void dui_app::system_event(const platform::os_event_type event)

@@ -7,8 +7,7 @@
 
 #include "cli.h"
 
-#include "../host/host-win32.h"
-#include <windows.h>
+#include "../host/folder-host.h"
 #include "../src/machine.h"
 
 #include <cstdio>
@@ -23,6 +22,25 @@ namespace
 {
 	constexpr uint32_t ibm_pc_hz = 4772727;
 
+	// Positions past 2 GB, which a long cannot hold on Windows.
+	bool seek_to(FILE* file, uint64_t at, int origin = SEEK_SET)
+	{
+#ifdef _WIN32
+		return _fseeki64(file, int64_t(at), origin) == 0;
+#else
+		return fseeko(file, off_t(at), origin) == 0;
+#endif
+	}
+
+	uint64_t position_of(FILE* file)
+	{
+#ifdef _WIN32
+		return uint64_t(_ftelli64(file));
+#else
+		return uint64_t(ftello(file));
+#endif
+	}
+
 	// A disk image file as a drive. With `snapshot` what is written stays in
 	// memory and the file is left as it was.
 	class image_drive final : public block_device
@@ -36,9 +54,9 @@ namespace
 		bool open(const char* path, bool snapshot)
 		{
 			snapshot_ = snapshot;
-			if (fopen_s(&file_, path, snapshot ? "rb" : "rb+") != 0 || file_ == nullptr) return false;
-			if (_fseeki64(file_, 0, SEEK_END) != 0) return false;
-			sectors_ = uint64_t(_ftelli64(file_)) / 512;
+			file_ = open_file(path, snapshot ? "rb" : "rb+");
+			if (file_ == nullptr || !seek_to(file_, 0, SEEK_END)) return false;
+			sectors_ = position_of(file_) / 512;
 			return sectors_ > 0;
 		}
 
@@ -54,8 +72,7 @@ namespace
 					memcpy(data, written->second.data(), 512);
 					continue;
 				}
-				if (_fseeki64(file_, int64_t(lba * 512), SEEK_SET) != 0 || fread(data, 1, 512, file_) != 512)
-					return false;
+				if (!seek_to(file_, lba * 512) || fread(data, 1, 512, file_) != 512) return false;
 			}
 			return true;
 		}
@@ -68,7 +85,7 @@ namespace
 				return true;
 			}
 			const size_t length = size_t(count) * 512;
-			return _fseeki64(file_, int64_t(lba * 512), SEEK_SET) == 0 && fwrite(data, 1, length, file_) == length;
+			return seek_to(file_, lba * 512) && fwrite(data, 1, length, file_) == length;
 		}
 
 	private:
@@ -79,7 +96,7 @@ namespace
 	};
 
 	// Keeps everything the console wrote, which the steps search.
-	class boot_host final : public win32_host
+	class boot_host final : public folder_host
 	{
 	public:
 		std::string console;
@@ -229,7 +246,7 @@ namespace
 		// clang-format on
 		for (const auto& entry : names)
 		{
-			if (_stricmp(entry.name, name) != 0) continue;
+			if (!same_text(entry.name, name)) continue;
 			key = entry.key;
 			return true;
 		}
@@ -311,8 +328,10 @@ int run_boot(int argc, char** argv)
 		else if (strcmp(arg, "--from") == 0 && value) from = char(argv[++i][0] | 0x20);
 		else if (strcmp(arg, "--chs") == 0 && value)
 		{
-			if (sscanf_s(argv[++i], "%u,%u", &heads, &sectors_per_track) != 2 || heads < 1 || heads > 256 ||
-			    sectors_per_track < 1 || sectors_per_track > 63)
+			char* end = nullptr;
+			heads = uint32_t(strtoul(argv[++i], &end, 10));
+			if (*end == ',') sectors_per_track = uint32_t(strtoul(end + 1, &end, 10));
+			if (*end != 0 || heads < 1 || heads > 256 || sectors_per_track < 1 || sectors_per_track > 63)
 			{
 				fprintf(stderr, "--chs wants heads (1-256) and sectors per track (1-63), as 16,63\n");
 				return 2;
@@ -423,8 +442,8 @@ int run_boot(int argc, char** argv)
 	{
 		if (log_path != nullptr)
 		{
-			FILE* log = nullptr;
-			if (fopen_s(&log, log_path, "wb") != 0 || log == nullptr)
+			FILE* log = open_file(log_path, "wb");
+			if (log == nullptr)
 			{
 				fprintf(stderr, "cannot write %s\n", log_path);
 				return 2;

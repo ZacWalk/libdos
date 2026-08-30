@@ -78,15 +78,15 @@ namespace
 	{
 		disk_sink& sink;
 		const disk_stamp& stamp;
-		disk_volume info;
+		disk_volume info{};
 		uint32_t sectors_per_fat = 0;
 		uint32_t root_entries = 0;
 		uint8_t media = 0;
 		uint32_t next_cluster = 2;
 		uint32_t last_cluster = 0; // the highest a file may use
 		uint32_t entries = 0;
-		std::vector<uint8_t> fat;
-		std::vector<uint8_t> root;
+		std::vector<uint8_t> fat{};
+		std::vector<uint8_t> root{};
 		uint8_t label[11] = {};
 
 		uint64_t data_start() const { return info.start + 1 + 2ull * sectors_per_fat + root_entries * 32 / sector; }
@@ -500,8 +500,8 @@ namespace
 	void describe_volume(disk_source& source, disk_volume& volume)
 	{
 		fat_layout f;
-		std::vector<uint8_t> fat;
-		std::vector<uint8_t> root;
+		std::vector<uint8_t> fat{};
+		std::vector<uint8_t> root{};
 		std::string error;
 		if (!open_volume(source, volume, f, fat, error) || !read_chain(source, f, fat, 0, 0, root, error)) return;
 		volume.formatted = true;

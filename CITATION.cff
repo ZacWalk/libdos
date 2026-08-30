@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "libdos"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/libdos"
+abstract: >-
+  libdos is an embeddable DOS emulator library for Windows and Linux, with the
+  tools built on it: demu, which runs a DOS program from the command line and is
+  also the debugger, the test suite and, through the ddc compiler, a C compiler
+  for 16-bit DOS; dui, a windowed app; and dimg, which makes bootable DOS disk
+  images. It emulates the hardware a program talks to, such as the CPU, the VGA,
+  the timer and the AdLib, and maps the software interfaces, INT 21h and the
+  BIOS, onto the host.
+keywords:
+  - "DOS"
+  - "MS-DOS"
+  - "emulator"
+  - "8086"
+  - "C compiler"
+  - "C++20"
+license: MIT

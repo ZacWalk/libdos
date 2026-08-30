@@ -1,4 +1,17 @@
 {
   "schema": 1,
-  "dependencies": {}
+  "dependencies": {
+    "ddc": {
+      "url": "https://github.com/ZacWalk/ddc.git",
+      "commit": "2d9a269a76346337f500fb9bd83dc056ddf26727",
+      "method": "application",
+      "sibling": "../ddc"
+    },
+    "libdesktop": {
+      "url": "https://github.com/ZacWalk/libdesktop.git",
+      "commit": "5b4ae616c4c611d202fce5c8e96f1897a50e21b4",
+      "method": "application",
+      "sibling": "../libdesktop"
+    }
+  }
 }

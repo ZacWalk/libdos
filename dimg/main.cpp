@@ -5,39 +5,98 @@
 // and the volumes and files on one, listed or copied out. The images are
 // disk/disk-image.h's; this is the files and the command line.
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
 #include <io.h>
+#else
+#include <unistd.h>
+#endif
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "disk-image.h"
 
 namespace
 {
+	FILE* open_file(const char* path, const char* mode)
+	{
+#ifdef _MSC_VER
+		FILE* file = nullptr;
+		return fopen_s(&file, path, mode) == 0 ? file : nullptr;
+#else
+		return std::fopen(path, mode);
+#endif
+	}
+
+	bool seek_to(FILE* file, uint64_t offset)
+	{
+#ifdef _WIN32
+		return _fseeki64(file, int64_t(offset), SEEK_SET) == 0;
+#else
+		return fseeko(file, off_t(offset), SEEK_SET) == 0;
+#endif
+	}
+
+	// What printf's %llu takes, which uint64_t is not on every system.
+	unsigned long long wide(uint64_t value)
+	{
+		return value;
+	}
+
 	bool read_file(const std::string& path, std::vector<uint8_t>& data)
 	{
-		FILE* file = nullptr;
-		if (fopen_s(&file, path.c_str(), "rb") != 0 || file == nullptr) return false;
+		FILE* file = open_file(path.c_str(), "rb");
+		if (file == nullptr) return false;
 		data.clear();
 		uint8_t buffer[65536];
-		size_t length;
-		while ((length = fread(buffer, 1, sizeof(buffer), file)) > 0) data.insert(data.end(), buffer, buffer + length);
+		// A short read is the end, or an error ferror tells apart.
+		for (size_t length = sizeof(buffer); length == sizeof(buffer);)
+		{
+			length = fread(buffer, 1, sizeof(buffer), file);
+			data.insert(data.end(), buffer, buffer + length);
+		}
 		const bool read = !ferror(file);
 		fclose(file);
 		return read;
 	}
 
+	bool same_name(const std::string& a, const char* b)
+	{
+		size_t i = 0;
+		for (; i < a.size() && b[i] != 0; ++i)
+			if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i])))
+				return false;
+		return i == a.size() && b[i] == 0;
+	}
+
+	// A file in the directory of DOS binaries, found whatever the case of its
+	// name where names have one.
 	std::string join(const std::string& directory, const char* name)
 	{
-		if (directory.empty() || directory.back() == '\\' || directory.back() == '/') return directory + name;
-		return directory + "\\" + name;
+		std::error_code error;
+		const std::filesystem::path folder = directory.empty() ? std::filesystem::path(".")
+		                                                       : std::filesystem::path(directory);
+		std::filesystem::path path = folder / name;
+		if (!std::filesystem::exists(path, error))
+		{
+			for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+			{
+				if (!same_name(entry.path().filename().string(), name)) continue;
+				path = entry.path();
+				break;
+			}
+		}
+		return path.string();
 	}
 
 	// 512 bytes of boot code at `offset` in a binary EXE2BIN made: the boot
@@ -60,8 +119,13 @@ namespace
 	disk_stamp make_stamp(time_t when, bool utc)
 	{
 		tm t = {};
+#ifdef _WIN32
 		if (utc) gmtime_s(&t, &when);
 		else localtime_s(&t, &when);
+#else
+		if (utc) gmtime_r(&when, &t);
+		else localtime_r(&when, &t);
+#endif
 		disk_stamp stamp;
 		stamp.time = uint16_t((t.tm_hour & 0x1f) << 11 | (t.tm_min & 0x3f) << 5 | (t.tm_sec / 2 & 0x1f));
 		stamp.date = uint16_t(((t.tm_year - 80) & 0x7f) << 9 | ((t.tm_mon + 1) & 0x0f) << 5 | (t.tm_mday & 0x1f));
@@ -75,20 +139,24 @@ namespace
 		explicit file_sink(FILE* file) : file(file) {}
 
 		// Sparse, so sectors never written take no space: _chsize_s would
-		// write zeros to the end.
+		// write zeros to the end. A file a POSIX system lengthens is sparse.
 		bool size(uint64_t bytes) override
 		{
+#ifdef _WIN32
 			const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
 			DWORD returned = 0;
 			DeviceIoControl(handle, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr);
 			LARGE_INTEGER end;
 			end.QuadPart = LONGLONG(bytes);
 			return SetFilePointerEx(handle, end, nullptr, FILE_BEGIN) && SetEndOfFile(handle);
+#else
+			return fflush(file) == 0 && ftruncate(fileno(file), off_t(bytes)) == 0;
+#endif
 		}
 
 		bool write(uint64_t offset, const uint8_t* data, size_t length) override
 		{
-			return _fseeki64(file, int64_t(offset), SEEK_SET) == 0 && fwrite(data, 1, length, file) == length;
+			return seek_to(file, offset) && fwrite(data, 1, length, file) == length;
 		}
 
 	private:
@@ -102,7 +170,7 @@ namespace
 
 		bool read(uint64_t offset, uint8_t* data, size_t length) override
 		{
-			return _fseeki64(file, int64_t(offset), SEEK_SET) == 0 && fread(data, 1, length, file) == length;
+			return seek_to(file, offset) && fread(data, 1, length, file) == length;
 		}
 
 	private:
@@ -193,8 +261,8 @@ namespace
 				fprintf(stderr, "Error: %s\n", error.c_str());
 				return 1;
 			}
-			FILE* file = nullptr;
-			if (fopen_s(&file, o.output.c_str(), "wb") != 0 || file == nullptr)
+			FILE* file = open_file(o.output.c_str(), "wb");
+			if (file == nullptr)
 			{
 				fprintf(stderr, "Error: cannot create '%s'\n", o.output.c_str());
 				return 1;
@@ -216,8 +284,8 @@ namespace
 
 		uint8_t master_boot[disk_sector_size];
 		if (!read_boot_code(o.binaries, "fdboot.bin", 0x600, master_boot)) return 1;
-		FILE* file = nullptr;
-		if (fopen_s(&file, o.output.c_str(), "wb+") != 0 || file == nullptr)
+		FILE* file = open_file(o.output.c_str(), "wb+");
+		if (file == nullptr)
 		{
 			fprintf(stderr, "Error: cannot create '%s'\n", o.output.c_str());
 			return 1;
@@ -232,24 +300,25 @@ namespace
 			return 1;
 		}
 		for (const disk_volume& v : report.volumes)
-			printf("  %c: %5llu MB at sector %10llu, type %02Xh, %2u sectors/cluster\n", v.drive, v.sectors / 2048,
-			       v.start, v.type, v.sectors_per_cluster);
+			printf("  %c: %5llu MB at sector %10llu, type %02Xh, %2u sectors/cluster\n", v.drive,
+			       wide(v.sectors / 2048), wide(v.start), v.type, v.sectors_per_cluster);
 		const uint64_t cylinder = uint64_t(report.heads) * report.sectors_per_track;
-		printf("Created %llu MB hard disk: %s\n", report.sectors / 2048, o.output.c_str());
+		printf("Created %llu MB hard disk: %s\n", wide(report.sectors / 2048), o.output.c_str());
 		printf("  Geometry: %u cylinders, %u heads, %u sectors/track (%llu sectors)\n", report.cylinders, report.heads,
-		       report.sectors_per_track, report.sectors);
+		       report.sectors_per_track, wide(report.sectors));
 		printf("  DOSBox:   imgmount 2 \"%s\" -size 512,%u,%u,%u -fs none\n", o.output.c_str(),
 		       report.sectors_per_track, report.heads, report.cylinders);
 		if (report.cylinders > 1024)
 			printf("  Beyond cylinder 1023: only the first %llu MB are reachable without LBA\n",
-			       1024 * cylinder / 2048);
+			       wide(1024 * cylinder / 2048));
 		return 0;
 	}
 
 	// The image's volumes, each with the letter DOS would give it.
 	bool open_image(const char* path, FILE*& file, std::vector<disk_volume>& volumes)
 	{
-		if (fopen_s(&file, path, "rb") != 0 || file == nullptr)
+		file = open_file(path, "rb");
+		if (file == nullptr)
 		{
 			fprintf(stderr, "Error: cannot open '%s'\n", path);
 			return false;
@@ -284,14 +353,14 @@ namespace
 			else printf("Partition type %02Xh, no DOS drive: ", v.type);
 			if (!v.formatted)
 			{
-				printf("not FAT12 or FAT16, %llu MB at sector %llu\n\n", v.sectors / 2048, v.start);
+				printf("not FAT12 or FAT16, %llu MB at sector %llu\n\n", wide(v.sectors / 2048), wide(v.start));
 				continue;
 			}
 			const uint64_t cluster_bytes = uint64_t(v.sectors_per_cluster) * disk_sector_size;
 			printf("%s, %s", v.label.empty() ? "no label" : v.label.c_str(), v.fat16 ? "FAT16" : "FAT12");
 			if (v.type && v.drive) printf(" type %02Xh", v.type);
-			printf(", %llu KB at sector %llu, %llu KB free\n", v.sectors / 2, v.start,
-			       v.free_clusters * cluster_bytes / 1024);
+			printf(", %llu KB at sector %llu, %llu KB free\n", wide(v.sectors / 2), wide(v.start),
+			       wide(v.free_clusters * cluster_bytes / 1024));
 			std::vector<disk_entry> entries;
 			std::string error;
 			if (!disk_list(source, v, entries, error))
@@ -356,8 +425,8 @@ namespace
 			fprintf(stderr, "Error: %s\n", error.c_str());
 			return 1;
 		}
-		FILE* out = nullptr;
-		if (fopen_s(&out, target, "wb") != 0 || out == nullptr)
+		FILE* out = open_file(target, "wb");
+		if (out == nullptr)
 		{
 			fprintf(stderr, "Error: cannot create '%s'\n", target);
 			return 1;
@@ -380,11 +449,16 @@ int main(int argc, char* argv[])
 	options o;
 	bool fixed_time = false;
 	time_t when = 0;
+#ifdef _WIN32
 	char epoch[32];
 	const DWORD epoch_length = GetEnvironmentVariableA("SOURCE_DATE_EPOCH", epoch, sizeof(epoch));
 	if (epoch_length > 0 && epoch_length < sizeof(epoch))
+#else
+	const char* epoch = std::getenv("SOURCE_DATE_EPOCH");
+	if (epoch != nullptr && epoch[0] != 0)
+#endif
 	{
-		when = time_t(_strtoi64(epoch, nullptr, 10));
+		when = time_t(std::strtoll(epoch, nullptr, 10));
 		fixed_time = true;
 	}
 	for (int i = 1; i < argc; ++i)
@@ -417,7 +491,7 @@ int main(int argc, char* argv[])
 		}
 		else if (arg == "-t" && value)
 		{
-			when = time_t(_strtoi64(argv[++i], nullptr, 10));
+			when = time_t(std::strtoll(argv[++i], nullptr, 10));
 			fixed_time = true;
 		}
 		else if (arg == "-lba") o.layout.lba_types = true;

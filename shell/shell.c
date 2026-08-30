@@ -1,6 +1,6 @@
 /* libdos by Zac Walker
  *
- * A DOS command interpreter, compiled by libdos cc and run as a real DOS
+ * A DOS command interpreter, compiled by ddc and run as a real DOS
  * program inside the emulator. The command set follows COMMAND.COM: the
  * internal commands are the ones in its COMTAB, and an external command is
  * looked for as .COM then .EXE, exactly as DOS does.

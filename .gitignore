@@ -20,7 +20,9 @@ debug_trace.log
 # Reference material and sample programs, kept locally only
 inspiration/
 
-# Programs built by libdos cc
+# Programs built by demu --cc
 shell/*.COM
 *.bmp
+# but dui's window icon on Linux
+!/app/res/app-icon.bmp
 /.dd/state/
