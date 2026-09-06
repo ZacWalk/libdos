@@ -1,7 +1,8 @@
-bench              2055 bytes  82C7EDD48CD179C6
-bench-386          1956 bytes  0A59764B08D3B204
-bench-O0           2466 bytes  615D1792225C985D
-roundtrip           621 bytes  2D5D1FFF79FCB5AD
-shell              4379 bytes  B4C6EF26B3664EEC
-hello              1030 bytes  D56B37268547F2A4
-bench-run        exit code 216, 3427774 instructions, 27567620 cycles
+bench              2048 bytes  EA475402CD8C612A
+bench-386          1925 bytes  83A74A26FC23A13E
+bench-O0           2470 bytes  9545E6B06866C143
+roundtrip           605 bytes  20961C47399A2B4E
+shell              4336 bytes  35008C70DFF0F345
+hello              1037 bytes  0CE17DACEE50322F
+xtree             39586 bytes  BDA1E9659AF752F0
+bench-run        exit code 216, 3292304 instructions, 26833440 cycles

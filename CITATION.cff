@@ -22,5 +22,5 @@ keywords:
   - "emulator"
   - "8086"
   - "C compiler"
-  - "C++20"
+  - "C++23"
 license: MIT

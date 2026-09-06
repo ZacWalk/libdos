@@ -326,7 +326,8 @@ static int __format(const char* format, va_list ap)
 		}
 		else if (format[i] == 's')
 		{
-			__emit_text(va_arg(ap, char*));
+			const char* text = va_arg(ap, char*);
+			__emit_text(text != (char*)0 ? text : "(null)");
 		}
 		else if (format[i] == '%')
 		{
@@ -373,8 +374,10 @@ int snprintf(char* into, size_t limit, const char* format, ...)
 FILE* fopen(const char* name, const char* mode)
 {
 	int handle;
+	int access;
+	if (mode == (const char*)0 || mode[0] == 0) return (FILE*)0;
 	// "r+", "w+" and "a+" read as well as write; AH=3Ch already opens both ways.
-	int access = mode[1] == '+' || (mode[1] != 0 && mode[2] == '+') ? 2 : 0;
+	access = mode[1] == '+' || (mode[1] != 0 && mode[2] == '+') ? 2 : 0;
 	if (mode[0] == 'w')
 	{
 		handle = __int21(0x3c00, 0, 0, (int)name); // create, truncating
@@ -458,8 +461,9 @@ static size_t __heap_used;
 void* malloc(size_t size)
 {
 	char* block;
+	if (size > (size_t)HEAP_SIZE) return (void*)0;
 	size = (size + 1) & ~(size_t)1;
-	if (__heap_used + size > HEAP_SIZE) return (void*)0;
+	if (size > (size_t)HEAP_SIZE - __heap_used) return (void*)0;
 	block = __heap + __heap_used;
 	__heap_used += size;
 	return (void*)block;
@@ -467,8 +471,12 @@ void* malloc(size_t size)
 
 void* calloc(size_t count, size_t size)
 {
-	void* block = malloc(count * size);
-	if (block != (void*)0) memset(block, 0, count * size);
+	size_t total;
+	void* block;
+	if (count != 0 && size > (size_t)HEAP_SIZE / count) return (void*)0;
+	total = count * size;
+	block = malloc(total);
+	if (block != (void*)0) memset(block, 0, total);
 	return block;
 }
 

@@ -2,8 +2,8 @@
 
 [![Build](https://github.com/ZacWalk/libdos/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/libdos/actions/workflows/build.yml)
 
-An embeddable DOS emulator library, and the tools built on it, for Windows and
-Linux:
+An embeddable DOS emulator library, and the tools built on it, for Windows,
+Linux and macOS:
 
 - **dui**, the windowed app: open a folder with a DOS game and play.
 - **demu** runs a DOS program headlessly from the command line, its console on
@@ -14,7 +14,10 @@ Linux:
 - **dimg** makes bootable DOS disk images - a floppy, or a hard disk
   partitioned and formatted as DOS 4.0's FDISK and FORMAT leave one - and lists
   or copies out their files.
-- `shell/` is a DOS command interpreter in C, built with demu.
+- `examples/` holds 16-bit DOS C programs built with demu: `shell/` (a DOS
+  command interpreter), `xtree/` (a lightweight 8088 XTree file manager built as
+  a small-model MZ `.EXE` for real IBM PC 5150 hardware and libdos), `hello/`
+  and `bench/`.
 
 libdos is not a PC emulator with DOS installed on it. It emulates the hardware
 a program talks to - the CPU, the VGA, the timer, the AdLib - and *maps* the
@@ -65,8 +68,8 @@ Windows x64 in a zip with its SHA-256, which dos4z's build downloads.
 ## Using it
 
 Link the `libdos` CMake target and include `machine.h`. A host implements
-`host_services` from `src/host.h` to decide what the emulated drive is -
-`host/folder-host.cpp` is a complete one over a folder - and steps the machine
+`host_services` from `src/emu/host.h` to decide what the emulated drive is -
+`src/host/folder-host.cpp` is a complete one over a folder - and steps the machine
 a frame at a time:
 
 ```cpp
@@ -86,9 +89,9 @@ while (!pc.exited())                           // the host's frame loop, 60 a se
 }
 ```
 
-`app/main.cpp` is a complete host application. For boot mode, implement
-`block_device` from `src/block-device.h` over wherever the disk's sectors live,
-`attach_disk` it and `power_on`; `cli/boot.cpp` does that with image files.
+`apps/dui/main.cpp` is a complete host application. For boot mode, implement
+`block_device` from `src/emu/block-device.h` over wherever the disk's sectors live,
+`attach_disk` it and `power_on`; `apps/demu/boot.cpp` does that with image files.
 
 Pulled into another CMake project - with `add_subdirectory` or `FetchContent` -
 libdos builds only its libraries: `libdos`, `libdos_disk` (disk images) and
@@ -98,22 +101,21 @@ top-level project, and only demu fetches ddc and only dui libdesktop.
 
 ## Building and testing
 
-On Windows, with PowerShell 7.4 or later and Visual Studio's MSVC, CMake and
-Ninja, which the vendored [dd](https://github.com/ZacWalk/dd) driver finds
-itself:
+On Windows, with Visual Studio's MSVC, CMake and Ninja, which `dd.ps1` finds itself:
 
 ```powershell
-.\dd.ps1 build                    # Debug and Release
-.\dd.ps1 test --label libdos      # build both, then run the suites
-.\dd.ps1 run                      # build Release, then wait for dui to exit
+.\dd.ps1 build             # Debug and Release
+.\dd.ps1 test -L libdos    # build both, then run the suites
+.\dd.ps1 run               # build Release, then wait for dui to exit
 ```
 
-On Linux, with GCC 13 or later, CMake 3.24 or later and Ninja, and for dui the
-development packages libdesktop's Linux backend needs, which the
+On Linux (GCC 13+) and macOS (Xcode Command Line Tools), build with `./dd`
+or CMake's presets (`linux-release`, `macos-release`); Linux dui needs the
+development packages libdesktop's Linux backend builds against, which the
 [CI workflow](.github/workflows/build.yml) installs:
 
 ```sh
-cmake --preset linux-release && cmake --build --preset linux-release
+cmake --preset linux-release && cmake --build --preset linux-release   # or macos-release
 ctest --preset linux-release -L libdos
 ./exe/dui                         # start dui
 ```
@@ -125,6 +127,7 @@ on Linux, the presets, running the suites directly, and the benchmark.
 
 - [docs/tools.md](docs/tools.md) - using dui, demu and dimg, and building DOS
   programs.
+- [docs/mcp.md](docs/mcp.md) - registering and driving dui as an MCP server.
 - [docs/building.md](docs/building.md) - building and testing on Windows and
   Linux.
 - [docs/design.md](docs/design.md) - what it emulates and how, and what each

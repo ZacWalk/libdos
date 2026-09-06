@@ -3,13 +3,13 @@
   "dependencies": {
     "ddc": {
       "url": "https://github.com/ZacWalk/ddc.git",
-      "commit": "2d9a269a76346337f500fb9bd83dc056ddf26727",
+      "commit": "a863e1192ab81648f2132155f3b8b6cafdb20c36",
       "method": "application",
       "sibling": "../ddc"
     },
     "libdesktop": {
       "url": "https://github.com/ZacWalk/libdesktop.git",
-      "commit": "5b4ae616c4c611d202fce5c8e96f1897a50e21b4",
+      "commit": "c89a7a798e6274bc8955a9078e00c3659962d900",
       "method": "application",
       "sibling": "../libdesktop"
     }

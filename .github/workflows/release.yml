@@ -15,17 +15,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Validate pinned dependency declarations
-        shell: pwsh
-        run: ./dd.ps1 dep install --non-interactive
-
       - name: Build and test Debug and Release
         shell: pwsh
-        run: ./dd.ps1 test --non-interactive
+        run: .\dd.ps1 test
 
       - name: Package
         shell: pwsh
@@ -34,7 +30,7 @@ jobs:
           New-Item -ItemType Directory -Path $name | Out-Null
           Copy-Item exe/demu.exe, exe/dimg.exe, exe/dui.exe, LICENSE, NOTICE.md, README.md -Destination $name
           New-Item -ItemType Directory -Path "$name/docs" | Out-Null
-          Copy-Item docs/*.md -Destination "$name/docs"   # the README's links, tools.md among them
+          Copy-Item docs/*.md -Destination "$name/docs"
           Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name.zip" | Set-Content -Path "$name.zip.sha256" -Encoding ascii
