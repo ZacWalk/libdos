@@ -71,6 +71,7 @@ void bios_reset(machine_state& s)
 	bios_state fresh;
 	for (int i = 0; i < bios_drive_count; ++i) fresh.drives[i] = s.bios.drives[i];
 	fresh.boot_drive = s.bios.boot_drive;
+	fresh.memory_kb = uint16_t(s.ram_end / 1024);
 	s.bios = fresh;
 
 	std::memset(s.memory + 0x400, 0, 0x100);
@@ -719,6 +720,13 @@ namespace
 	void disk_interrupt(machine_state& s)
 	{
 		cpu_state& c = s.cpu;
+		// Whatever the caller's flags, interrupts are on when INT 13h returns:
+		// the IBM PC's BIOS turns them on and returns with RET 2, throwing the
+		// caller's flags away, and the XT-IDE Universal BIOS sets IF in those it
+		// returns. IO.SYS's hook calls INT 13h with interrupts off and passes
+		// the flags it gets on to DOS, which would otherwise run on without
+		// them, losing timer ticks, after every disk access.
+		cpu_set_iret_flag(s, flag_if, true);
 		const uint8_t function = c.ah();
 		const bool hard = (c.dl() & 0x80) != 0;
 		const int index = bios_drive_index(c.dl());

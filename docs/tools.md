@@ -113,11 +113,13 @@ demu -r C:\src\dos4z C:\src\dos4z\dos\TOOLS\NMAKE.EXE
 demu --boot -a dos.img [-c hd.img] --expect "A>" --line "dir" --expect "bytes free" --screen
 ```
 
-powers on an IBM PC 5150 - an 8088 at 4.77 MHz, 640 KB, the ROM's model byte
-and date - with disk images as its floppies (`-a`, `-b`) and hard disks (`-c`,
-`-d`), and boots from A: if it has a floppy and C: if not. Nothing is mapped
-in: the DOS on the disk brings its own INT 21h, and the BIOS under it is
-libdos's, with INT 13h reading and writing the images. A hard disk has the
+powers on an IBM PC 5150 - an 8088 at 4.77 MHz, 640 KB unless `--mem <KB>`
+sets a smaller size (32 to 640 KB: INT 12h reports it and nothing answers
+in the gap before video memory), the ROM's model byte and date - with disk
+images as its floppies (`-a`, `-b`) and hard disks (`-c`, `-d`), and boots
+from A: if it has a floppy and C: if not. Nothing is mapped in: the DOS on
+the disk brings its own INT 21h, and the BIOS under it is libdos's, with
+INT 13h reading and writing the images. A hard disk has the
 geometry its partition table was made for - each partition ends on a
 cylinder, so its last head and sector say - or, blank, dimg's for its size. It
 has the LBA calls, AH=41h-48h, unless `--no-lba` takes them away, so both of a
@@ -125,18 +127,22 @@ DOS's paths to a disk can be tried, and like the XT-IDE Universal BIOS it moves
 at most 127 sectors a call.
 
 The steps that follow run in order against everything written through INT
-10h: wait for text, type, press a key, reboot. A key goes in once the console
-has been quiet for a moment, as a person types, so a program that flushes the
-keyboard after its prompt still gets it. demu exits 0 when every step has
-happened and every key typed has been read, 1 when an `--expect` timed out or
-keys were left unread, and 2 when the machine stopped - as the 8086 model does
-at any instruction an 8088 does not have.
+10h: wait for text, type, press a key, reboot. `--key` names the keys that are
+not characters - Home, PgDn, Del, F1 to F10 and the rest - and Shift, Ctrl or
+Alt with one, as the 5150's keyboard and BIOS give them: `ctrl+c` is ^C. A key
+goes in once the console has been quiet for a moment, as a person types, so a
+program that flushes the keyboard after its prompt still gets it. demu exits 0
+when every step has happened and every key typed has been read, 1 when an
+`--expect` timed out or keys were left unread, and 2 when the machine stopped -
+as the 8086 model does at any instruction an 8088 does not have.
 
 The BIOS is an XT's with an XT-IDE card's disks rather than the 5150's own to
 the letter: INT 13h answers AH=08h and 15h for a floppy, and has no DMA
-boundary error, no change line and no AH=17h or 18h. INT 14h and 17h, the
-serial and printer BIOS, do nothing; there is no Ctrl+Alt+Del, so a test
-restarts with `--reboot`; and the display is libdos's VGA in mode 3.
+boundary error, no change line and no AH=17h or 18h. Like the real ones it
+returns with interrupts on whatever the caller's flags, which keeps DOS's
+clock ticking through its disk accesses. INT 14h and 17h, the serial and
+printer BIOS, do nothing; there is no Ctrl+Alt+Del, so a test restarts with
+`--reboot`; and the display is libdos's VGA in mode 3.
 `--expect` sees only what goes through INT 10h: a program writing straight to
 video memory shows on `--screen` but not to `--expect`.
 

@@ -51,7 +51,9 @@ struct machine_state
 	uint64_t cycles = 0;
 	uint32_t cpu_hz = 8000000;
 	cpu_model model = cpu_model::i386;
-	bool boot_mode = false; // no DOS mapped in: whatever was booted owns INT 20h and up
+	bool boot_mode = false;        // no DOS mapped in: whatever was booted owns INT 20h and up
+	uint16_t boot_memory_kb = 640; // the RAM a booted machine has, from address 0
+	uint32_t ram_end = 0xa0000;    // where RAM stops; nothing answers from there to A0000h
 	bool exited = false;
 	uint8_t exit_code = 0;
 	bool faulted = false; // stopped by the emulator, not by the program; `error` says why
@@ -64,24 +66,29 @@ inline uint32_t linear_address(uint16_t segment, uint16_t offset)
 	return (uint32_t(segment) << 4) + offset;
 }
 
-// The A0000-BFFFF window belongs to the display adapter; everything else is
-// plain RAM. These two functions are the only path to memory.
+// Below `ram_end` is RAM. The A0000-BFFFF window belongs to the display
+// adapter and everything from C0000 up is ROM, and a booted machine with less
+// than 640 KB fitted has nothing in between: reads find FFh and writes are
+// lost. These two functions are the only path to memory.
 inline uint8_t mem_read8(machine_state& s, uint32_t address)
 {
 	address &= 0xfffff;
-	if (address >= 0xa0000 && address < 0xc0000) return vga_mem_read(s, address);
+	if (address >= s.ram_end)
+	{
+		if (address >= 0xa0000 && address < 0xc0000) return vga_mem_read(s, address);
+		if (address < 0xa0000) return 0xff;
+	}
 	return s.memory[address];
 }
 
 inline void mem_write8(machine_state& s, uint32_t address, uint8_t value)
 {
 	address &= 0xfffff;
-	if (address >= 0xa0000 && address < 0xc0000)
+	if (address >= s.ram_end)
 	{
-		vga_mem_write(s, address, value);
+		if (address >= 0xa0000 && address < 0xc0000) vga_mem_write(s, address, value);
 		return;
 	}
-	if (address >= 0xc0000) return; // ROM
 	s.memory[address] = value;
 }
 
@@ -196,6 +203,11 @@ public:
 	// A program jumping to FFFF:0000 does the same. False if there is nothing
 	// to boot there, with error() saying so.
 	bool power_on(uint8_t drive);
+
+	// The memory a booted machine has fitted, 32 KB to 640 KB (the default),
+	// as on a 5150 with less: INT 12h reports it and nothing answers above it.
+	// Kept across power_on; false for a size out of range.
+	bool set_memory_kb(uint32_t kb);
 
 	// Runs a program by name, exactly as typing it at the prompt would, so it
 	// returns to the prompt when it ends.

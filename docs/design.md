@@ -10,7 +10,7 @@ in [tools.md](tools.md), and building DOS programs with ddc in
 | Part | Coverage |
 |------|----------|
 | CPU | 8086 and 80186: every documented opcode and addressing mode, the segment wrap, BCD arithmetic, and string instructions that resume correctly after an interrupt; and the 80386's two-byte opcodes in their 16-bit forms. The 8086 models stop at anything an IBM PC's 8088 does not have |
-| Memory | The full 1 MiB real-mode space with the MCB chain, PSP and environment block a program expects to walk |
+| Memory | The full 1 MiB real-mode space with the MCB chain, PSP and environment block a program expects to walk; in boot mode as little as 32 KB of RAM, with nothing answering above it |
 | VGA / EGA / CGA | 256 KiB of display memory with the graphics controller's four write modes, both read modes, latches, set/reset and bit mask; text modes, CGA 04h-06h, EGA 0Dh-10h, VGA 11h-13h; the 256-entry DAC and the EGA-compatible palette |
 | Timer | 8253 channels 0 and 2. A game that reprograms channel 0 for a music tick gets IRQ 0 at that rate, not at 18.2 Hz |
 | Interrupts | Two 8259s with real priority and masking, driving INT 8 and INT 9 through the vector table so a program can hook or chain them |
@@ -107,12 +107,13 @@ attaches as `block_device`s - two floppies, as an XT has them, and two hard
 disks as an XT-IDE card's BIOS presents them: CHS with up to 256 heads, plus
 the LBA calls when the drive is given them, 127 sectors at most a call as EDD
 and the XT-IDE Universal BIOS allow - and INT 19h reads the boot drive's first
-sector to `0000:7C00` and jumps to it. Nothing is timed: a sector arrives the
-moment it is asked for, so a whole FORMAT runs in a second. A host that wants
-to watch the console has `video_text`, every character through INT 10h in
-order, which is what demu's `--expect` reads. The power-on callback is only
-answered in boot mode: a program under the mapped DOS that runs into it does
-not get a machine without its DOS.
+sector to `0000:7C00` and jumps to it. Like the real ones, INT 13h returns with
+interrupts on whatever the caller's flags were. Nothing is timed: a sector
+arrives the moment it is asked for, so a whole FORMAT runs in a second. A host
+that wants to watch the console has `video_text`, every character through INT
+10h in order, which is what demu's `--expect` reads. The power-on callback is
+only answered in boot mode: a program under the mapped DOS that runs into it
+does not get a machine without its DOS.
 
 ## The callback opcode
 
