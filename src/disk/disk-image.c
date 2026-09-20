@@ -371,7 +371,11 @@ static bool name_matches(dd_view_u8 wanted, const disk_entry* e)
 	DOS_CHECK(wanted.len == sizeof e->name);
 	for (size_t i = 0; i < wanted.len; ++i)
 	{
-		if (wanted.p[i] != upper(e->name[i]))
+		// A stored 05h stands for a name that really starts with E5h, as the listing shows it; either spelling of
+		// the wanted name finds it.
+		const uint8_t want = i == 0 && wanted.p[i] == 0x05 ? 0xe5 : wanted.p[i];
+		const uint8_t have = i == 0 && e->name[i] == 0x05 ? 0xe5 : upper(e->name[i]);
+		if (want != have)
 		{
 			return false;
 		}
@@ -1208,9 +1212,11 @@ dd_status dos_disk_build_hard_disk(const dos_disk_layout* layout, dd_view_u8 mas
 	return status;
 }
 
-/* What a boot sector's parameter block says about a volume that starts at sector start: false for one that is not a
-   FAT12 or FAT16 volume's, or that holds nothing. */
-static bool parse_boot_sector(dd_view_u8 boot, uint64_t start, fat_layout* f)
+/* What a boot sector's parameter block says about a volume that starts at sector start and has limit sectors, 0 when
+   nothing bounds it: false for one that is not a FAT12 or FAT16 volume's, that holds nothing, or whose FATs and root
+   directory do not fit in it. A parameter block can claim more sectors than its partition has; the clusters past the
+   partition's end are not the volume's, and are left out so nothing reads the next partition through them. */
+static bool parse_boot_sector(dd_view_u8 boot, uint64_t start, uint64_t limit, fat_layout* f)
 {
 	dd_reader r = dd_reader_make(boot);
 	dd_read_seek(&r, 11);
@@ -1228,9 +1234,8 @@ static bool parse_boot_sector(dd_view_u8 boot, uint64_t start, fat_layout* f)
 	{
 		return false;
 	}
-	const uint64_t sectors = small_sectors != 0 ? small_sectors : large_sectors;
+	const uint64_t claimed = small_sectors != 0 ? small_sectors : large_sectors;
 	uint64_t data;
-	uint64_t clusters;
 	if (bytes_per_sector != DOS_DISK_SECTOR_SIZE || sectors_per_cluster == 0 ||
 	    (sectors_per_cluster & (sectors_per_cluster - 1)) != 0 || reserved == 0 || fats == 0 || fats > 2 ||
 	    root_entries == 0 || sectors_per_fat == 0 || media < 0xf0)
@@ -1239,14 +1244,25 @@ static bool parse_boot_sector(dd_view_u8 boot, uint64_t start, fat_layout* f)
 	}
 	data = reserved + (uint64_t)fats * sectors_per_fat +
 	       (root_entries * 32 + DOS_DISK_SECTOR_SIZE - 1) / DOS_DISK_SECTOR_SIZE;
+	if (claimed <= data)
+	{
+		return false;
+	}
+	/* The FAT's type is the parameter block's to say, whatever fits. */
+	const uint64_t claimed_clusters = (claimed - data) / sectors_per_cluster;
+	if (claimed_clusters == 0 || claimed_clusters >= 65525)
+	{
+		return false; /* FAT32 starts here */
+	}
+	const uint64_t sectors = limit != 0 && claimed > limit ? limit : claimed;
 	if (sectors <= data)
 	{
 		return false;
 	}
-	clusters = (sectors - data) / sectors_per_cluster;
-	if (clusters == 0 || clusters >= 65525)
+	const uint64_t clusters = (sectors - data) / sectors_per_cluster;
+	if (clusters == 0)
 	{
-		return false; /* FAT32 starts here */
+		return false;
 	}
 	f->sectors = sectors;
 	f->sectors_per_cluster = sectors_per_cluster;
@@ -1256,7 +1272,7 @@ static bool parse_boot_sector(dd_view_u8 boot, uint64_t start, fat_layout* f)
 	f->root_start = f->fat_start + (uint64_t)fats * sectors_per_fat;
 	f->data_start = start + data;
 	f->clusters = (uint32_t)clusters;
-	f->fat16 = clusters >= 4085;
+	f->fat16 = claimed_clusters >= 4085;
 	return true;
 }
 
@@ -1338,7 +1354,9 @@ static dd_status read_chain(dd_arena* a, const dd_file_reader* image, const volu
 	return DD_OK;
 }
 
-static dd_status open_volume(dd_arena* a, const dd_file_reader* image, uint64_t start, volume_io* io, dd_error* error)
+/* A volume of limit sectors from start, 0 when nothing bounds it, with its FAT read. */
+static dd_status open_volume(dd_arena* a, const dd_file_reader* image, uint64_t start, uint64_t limit, volume_io* io,
+                             dd_error* error)
 {
 	uint8_t boot[DOS_DISK_SECTOR_SIZE];
 	dd_status read;
@@ -1348,7 +1366,7 @@ static dd_status open_volume(dd_arena* a, const dd_file_reader* image, uint64_t 
 	{
 		return fail_text(error, read, "cannot read the boot sector");
 	}
-	if (!parse_boot_sector(dos_view_u8_make(boot, sizeof boot), start, &io->f))
+	if (!parse_boot_sector(dos_view_u8_make(boot, sizeof boot), start, limit, &io->f))
 	{
 		return fail_text(error, DD_MALFORMED, "not a FAT12 or FAT16 volume");
 	}
@@ -1387,7 +1405,7 @@ static dd_status describe_volume(dd_arena* a, const dd_file_reader* image, draft
 	disk_list root = {NULL, 0, 0};
 	uint8_t boot[DOS_DISK_SECTOR_SIZE];
 	uint32_t cluster;
-	dd_status status = open_volume(a, image, volume->start, &io, NULL);
+	dd_status status = open_volume(a, image, volume->start, volume->sectors, &io, NULL);
 	if (status == DD_NO_MEMORY)
 	{
 		return status;
@@ -1598,7 +1616,7 @@ static dd_status read_volumes(dd_arena* a, const dd_file_reader* image, dd_pack*
 	/* A boot sector starts with a jump over its parameter block, which a master boot record's code does not. */
 	dd_reader r = dd_reader_make(sector);
 	const uint8_t jump = dd_read_u8(&r);
-	if (!r.failed && (jump == 0xeb || jump == 0xe9) && parse_boot_sector(sector, 0, &f))
+	if (!r.failed && (jump == 0xeb || jump == 0xe9) && parse_boot_sector(sector, 0, 0, &f))
 	{
 		status = add_partition(a, image, 0, 0, f.sectors, &volumes, error);
 		if (status != DD_OK)
@@ -1716,13 +1734,13 @@ static dd_status list_tree(lister* l, dd_error* error)
 	return DD_OK;
 }
 
-static dd_status list_volume(dd_arena* a, const dd_file_reader* image, uint64_t start, dd_pack* pack,
+static dd_status list_volume(dd_arena* a, const dd_file_reader* image, uint64_t start, uint64_t limit, dd_pack* pack,
                              const dos_disk_listing** out, dd_error* error)
 {
 	volume_io io;
 	lister l;
 	draft_entry_list list;
-	dd_status status = open_volume(a, image, start, &io, error);
+	dd_status status = open_volume(a, image, start, limit, &io, error);
 	if (status != DD_OK)
 	{
 		return status;
@@ -1751,7 +1769,7 @@ dd_status dos_disk_list(const dd_file_reader* image, const dos_disk_volume* volu
 {
 	DOS_CHECK(image != NULL && volume != NULL && scratch != NULL && pack != NULL && out != NULL);
 	const dd_arena_mark mark = dd_arena_save(scratch);
-	const dd_status status = list_volume(scratch, image, volume->start, pack, out, error);
+	const dd_status status = list_volume(scratch, image, volume->start, volume->sectors, pack, out, error);
 	dd_arena_restore(scratch, mark);
 	return status;
 }
@@ -1778,11 +1796,11 @@ static bool next_component(dd_string path, size_t* at, dd_string* name)
 	return true;
 }
 
-static dd_status read_file(dd_arena* a, const dd_file_reader* image, uint64_t start, dd_string path, dd_slice_u8 out,
-                           size_t* out_size, dd_error* error)
+static dd_status read_file(dd_arena* a, const dd_file_reader* image, uint64_t start, uint64_t limit, dd_string path,
+                           dd_slice_u8 out, size_t* out_size, dd_error* error)
 {
 	volume_io io;
-	dd_status status = open_volume(a, image, start, &io, error);
+	dd_status status = open_volume(a, image, start, limit, &io, error);
 	size_t count = 0;
 	size_t at = 0;
 	size_t index;
@@ -1873,7 +1891,7 @@ dd_status dos_disk_read_file(const dd_file_reader* image, const dos_disk_volume*
 {
 	DOS_CHECK(image != NULL && volume != NULL && scratch != NULL && size != NULL);
 	const dd_arena_mark mark = dd_arena_save(scratch);
-	const dd_status status = read_file(scratch, image, volume->start, path, out, size, error);
+	const dd_status status = read_file(scratch, image, volume->start, volume->sectors, path, out, size, error);
 	dd_arena_restore(scratch, mark);
 	return status;
 }

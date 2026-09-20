@@ -554,6 +554,23 @@ static void test_attributes(dd_test* t)
 		DD_EXPECT_OK(t, create_file(&d, "C:\\HIDSYS.DAT", 0x06, &made));
 		close_file(&d, made);
 		DD_EXPECT(t, info_of(&d, "C:\\HIDSYS.DAT", &info) == DD_OK && (info.attributes & 0x06) == 0x06);
+
+		/* A file written after it was renamed is the one marked for archiving, not another that has taken its old
+		   name. */
+		uint32_t moved = 0;
+		uint32_t other = 0;
+		DD_EXPECT_OK(t, create_file(&d, "C:\\FIRST.DAT", 0, &moved));
+		DD_EXPECT_OK(t, create_file(&d, "C:\\SECOND.DAT", 0, &other));
+		DD_EXPECT_EQ_U64(t, 3, write_to(&d, other, "xyz"));
+		close_file(&d, other);
+		DD_EXPECT_OK(t, rename_file(&d, "C:\\FIRST.DAT", "C:\\THIRD.DAT"));
+		DD_EXPECT_OK(t, rename_file(&d, "C:\\SECOND.DAT", "C:\\FIRST.DAT"));
+		DD_EXPECT_OK(t, set_attributes(&d, "C:\\THIRD.DAT", 0)); /* Windows marks a file it renames */
+		DD_EXPECT_OK(t, set_attributes(&d, "C:\\FIRST.DAT", 0));
+		DD_EXPECT_EQ_U64(t, 1, write_to(&d, moved, "!"));
+		close_file(&d, moved);
+		DD_EXPECT(t, info_of(&d, "C:\\THIRD.DAT", &info) == DD_OK && info.size == 1 && (info.attributes & 0x20) != 0);
+		DD_EXPECT(t, info_of(&d, "C:\\FIRST.DAT", &info) == DD_OK && info.size == 3 && (info.attributes & 0x20) == 0);
 	}
 	drive_free(t, &d);
 }

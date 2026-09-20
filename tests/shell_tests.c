@@ -7,9 +7,12 @@
 #include "machine-state.h"
 
 #include "fake_host.h"
+#include "libdos/debug.h"
 #include "suites.h"
 #include "support.h"
 
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 
 /* mov ah,9 / mov dx,010Ch / int 21h / mov ax,4C05h / int 21h / "HELLO$" */
@@ -236,6 +239,34 @@ static void test_run_program(dd_test* t)
 	dos_fake_host_destroy(host);
 }
 
+/* MEM and the debugger walk the whole chain: with more blocks than any fixed count, both still count all the free
+   memory left, and MEM's line is the debugger's. */
+static void test_mem_chain(dd_test* t)
+{
+	dos_machine* m = dos_test_machine(t);
+	if (m == NULL)
+	{
+		return;
+	}
+	dos_machine_start_shell(m);
+	dos_debug_state before;
+	dos_debug_capture(m, &before);
+	uint16_t largest = 0;
+	for (uint32_t i = 0; i < 300; ++i)
+	{
+		(void)dos_alloc(m, 0, &largest); /* each costs a paragraph for its control block */
+	}
+	dos_debug_state after;
+	dos_debug_capture(m, &after);
+	DD_EXPECT_EQ_U64(t, (uint16_t)(before.free_paragraphs - 300), after.free_paragraphs);
+	char expected[96];
+	(void)snprintf(expected, sizeof expected, "%6" PRIu32 " bytes free, largest block %" PRIu32 " bytes",
+	               (uint32_t)after.free_paragraphs * 16, (uint32_t)after.largest_block * 16);
+	type_line(m, "mem\r");
+	DD_EXPECT(t, dos_test_contains(dos_test_screen(t, m), expected));
+	dos_test_machine_free(t, m);
+}
+
 static const dd_test_case cases[] = {
 	{"builtins", test_builtins},
 	{"program_from_prompt", test_program_from_prompt},
@@ -244,6 +275,7 @@ static const dd_test_case cases[] = {
 	{"short_read", test_short_read},
 	{"program_arguments", test_program_arguments},
 	{"run_program", test_run_program},
+	{"mem_chain", test_mem_chain},
 };
 
 const dd_test_suite dos_shell_suite = {"shell", cases, sizeof cases / sizeof cases[0]};

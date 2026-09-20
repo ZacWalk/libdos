@@ -300,15 +300,7 @@ dd_status dos_machine_init(dd_slice_u8 block, const dos_machine_config* config, 
 	m->dos.config.version_minor = config->version_minor;
 	m->dos.current_drive = 2;
 	m->dos.switch_char = '/';
-	for (size_t i = 0; i < sizeof m->pit.channel / sizeof m->pit.channel[0]; ++i)
-	{
-		dos_pit_channel* channel = &m->pit.channel[i];
-		channel->reload = 0xffff;
-		channel->mode = 3;
-		channel->access = 3;
-		channel->gate = true;
-		channel->counter = 0x10000;
-	}
+	dos_pit_reset(&m->pit);
 	m->pic.master.imr = 0xff;
 	m->pic.master.base = 8;
 	m->pic.slave.imr = 0xff;

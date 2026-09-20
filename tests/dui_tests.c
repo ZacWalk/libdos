@@ -513,6 +513,26 @@ static void test_picture(dd_test* t)
 		DD_EXPECT(t, a->offscreen && !a->sound_on && !a->audio_open);
 		DD_EXPECT(t, pf_window_get(DUI_WINDOW, &info) == DD_OK && info.frames > 0);
 		DD_EXPECT(t, dos_machine_shell_active(a->machine));
+		{
+			/* A wait for the prompt is met at the prompt, until a reset or a mount ends it: then it never is, though
+			   the next session comes to a prompt of its own. A wait taken after is met again. */
+			dui_wait* w = dui_take_wait(a, 0, 1000);
+			if (DD_EXPECT(t, w != NULL))
+			{
+				w->prompt = true;
+				DD_EXPECT(t, dui_wait_matched(a, w));
+				dui_end_waits(a);
+				DD_EXPECT(t, !dui_wait_matched(a, w));
+				w->used = false;
+				dui_wait* next = dui_take_wait(a, 0, 1000);
+				if (DD_EXPECT(t, next != NULL))
+				{
+					next->prompt = true;
+					DD_EXPECT(t, dui_wait_matched(a, next));
+					next->used = false;
+				}
+			}
+		}
 		DD_EXPECT(t, same_path(dos_folder_host_root(a->host), args[1]));
 		DD_EXPECT(t, a->layout.width > 0 && a->layout.height > 0);
 		DD_EXPECT(t, a->layout.scale_x >= 1 && a->layout.scale_y >= 1);

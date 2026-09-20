@@ -161,6 +161,7 @@ typedef struct dui_wait
 	bool used;
 	bool prompt;
 	bool has_frame;
+	bool ended;          /* a reset or a mount came while it waited: it answers at once, unmatched */
 	uint32_t generation; /* rises each time the record is taken, leaving the keys of earlier calls stale */
 	uint64_t frame;
 	uint64_t expires_ns; /* past it a record whose call was cancelled is taken again */
@@ -339,5 +340,10 @@ dui_wait* dui_take_wait(dui_app* a, uint64_t now_ns, uint32_t timeout_ms);
 uintptr_t dui_wait_key(const dui_app* a, const dui_wait* w);
 /* The record a key names; null where the key is stale, its record let go or taken again since. */
 dui_wait* dui_wait_of(dui_app* a, uintptr_t key);
+/* Ends every call waiting on the machine: a reset or a mount starts another session, whose screen and prompt are not
+   what the calls waited for, so each answers at once that its condition was not met. */
+void dui_end_waits(dui_app* a);
+/* Whether a wait's condition holds now. An ended wait's never does. */
+bool dui_wait_matched(dui_app* a, const dui_wait* w);
 
 #endif

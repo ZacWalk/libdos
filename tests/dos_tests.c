@@ -9,6 +9,7 @@
 #include "machine-state.h"
 
 #include "fake_host.h"
+#include "libdos/debug.h"
 #include "suites.h"
 #include "support.h"
 
@@ -430,6 +431,52 @@ static void test_handles(dd_test* t)
 	dos_fake_host_destroy(host);
 }
 
+/* A file opened in a directory that is not there is path not found, not file not found; and a file renamed while open
+   is known to the system file table by its new name, so its date and time are its own. */
+static void test_rename_open(dd_test* t)
+{
+	static const uint8_t program[0x60] = {
+		0xba,         0x30, 0x01, /* mov dx,NOPE\X.TXT */
+		0xb8,         0x00, 0x3d, /* mov ax,3D00h */
+		0xcd,         0x21,       /* int 21h */
+		0xa3,         0x50, 0x01, /* mov [150h],ax */
+		0xba,         0x40, 0x01, /* mov dx,A.TXT */
+		0xb8,         0x00, 0x3d, /* mov ax,3D00h */
+		0xcd,         0x21,       /* int 21h */
+		0xa3,         0x52, 0x01, /* mov [152h],ax */
+		0xba,         0x40, 0x01, /* mov dx,A.TXT */
+		0xbf,         0x48, 0x01, /* mov di,C.TXT */
+		0xb4,         0x56,       /* mov ah,56h */
+		0xcd,         0x21,       /* int 21h */
+		0xeb,         0xfe,       /* jmp $ */
+		[0x30] = 'N', 'O',  'P',  'E', '\\', 'X',          '.', 'T', 'X', 'T', 0, [0x40] = 'A',
+		'.',          'T',  'X',  'T', 0,    [0x48] = 'C', '.', 'T', 'X', 'T', 0,
+	};
+	dos_fake_host* host = dos_fake_host_create(t);
+	dos_machine* m = dos_test_machine(t);
+	if (host != NULL && m != NULL)
+	{
+		DD_EXPECT(t, dos_fake_host_add_text(host, "C:\\A.TXT", "aa"));
+		const dos_host table = dos_fake_host_table(host);
+		dos_machine_set_host(m, &table);
+		if (DD_EXPECT_OK(t, dos_machine_load_program(m, dd_view_of(program, sizeof program),
+		                                             dos_test_str("C:\\TEST.COM"), dos_test_str(""), NULL)))
+		{
+			dos_test_frames(m, 5);
+			const uint16_t psp = m->dos.psp_segment;
+			DD_EXPECT_EQ_U64(t, 3, dos_read16(m, psp, 0x150));
+			DD_EXPECT(t, dos_fake_host_has_file(host, "C:\\C.TXT") && !dos_fake_host_has_file(host, "C:\\A.TXT"));
+			const uint8_t file = dos_handle_file(m, dos_read16(m, psp, 0x152));
+			if (DD_EXPECT(t, file != DOS_NO_FILE))
+			{
+				DD_EXPECT(t, strcmp(m->dos.files[file].path, "C:\\C.TXT") == 0);
+			}
+		}
+	}
+	dos_test_machine_free(t, m);
+	dos_fake_host_destroy(host);
+}
+
 /* COMMAND.COM /C, carried out natively: built-in commands, redirection, a program found along PATH and its exit code,
    a host's own program, and the console a host takes over. */
 static void test_command_line(dd_test* t)
@@ -765,6 +812,405 @@ static void test_abandoned_searches(dd_test* t)
 	dos_fake_host_destroy(host);
 }
 
+/* The free paragraphs and the largest free block, as the debugger reports them. */
+static void free_memory(dos_machine* m, uint16_t* free_paragraphs, uint16_t* largest)
+{
+	dos_debug_state state;
+	dos_debug_capture(m, &state);
+	*free_paragraphs = state.free_paragraphs;
+	*largest = state.largest_block;
+}
+
+/* A block is the size asked for, and the free block left after it is a block of its own even when it is empty: a
+   request one paragraph short of a free block leaves none, and a block grown to one paragraph short of the free space
+   after it leaves none either. */
+static void test_memory_fit(dd_test* t)
+{
+	dos_machine* m = dos_test_machine(t);
+	if (m == NULL)
+	{
+		return;
+	}
+	uint16_t largest = 0;
+	const uint16_t first = dos_alloc(m, 0x8fdd, &largest); /* leaves a free block of 20h paragraphs */
+	DD_EXPECT(t, first != 0);
+	const uint16_t exact = dos_alloc(m, 0x1f, &largest); /* one short of that block */
+	DD_EXPECT(t, exact != 0);
+	DD_EXPECT_EQ_U64(t, 0x1f, dos_read16(m, (uint16_t)(exact - 1), 3)); /* the block is 1Fh paragraphs */
+	DD_EXPECT_EQ_U64(t, 0, dos_read16(m, (uint16_t)(exact + 0x1f), 3)); /* and the block after it is empty */
+	DD_EXPECT(t, dos_free(m, exact));                                   /* it merges with that empty block */
+	/* Free, the two make 20h paragraphs: the first block grows to one short of them, and keeps its name. */
+	dos_write8(m, (uint16_t)(first - 1), 8, 'X');
+	DD_EXPECT(t, dos_resize(m, first, 0x8ffd, &largest));
+	DD_EXPECT_EQ_U64(t, 0x8ffd, dos_read16(m, (uint16_t)(first - 1), 3));
+	DD_EXPECT_EQ_U64(t, 'X', dos_read8(m, (uint16_t)(first - 1), 8));
+	DD_EXPECT_EQ_U64(t, 0, dos_read16(m, (uint16_t)(first + 0x8ffd), 3));
+	dos_test_machine_free(t, m);
+}
+
+/* A segment is a block only when the chain holds its control block: a byte inside a block that reads as one does not
+   make a block, so it can be neither freed nor resized. */
+static void test_memory_refused(dd_test* t)
+{
+	dos_machine* m = dos_test_machine(t);
+	if (m == NULL)
+	{
+		return;
+	}
+	uint16_t largest = 0;
+	const uint16_t block = dos_alloc(m, 0x20, &largest);
+	DD_EXPECT(t, block != 0);
+	dos_write8(m, (uint16_t)(block + 1), 0, 'M'); /* a control block's type, inside the block */
+	DD_EXPECT(t, !dos_free(m, (uint16_t)(block + 2)));
+	DD_EXPECT(t, !dos_resize(m, (uint16_t)(block + 2), 0x40, &largest));
+	DD_EXPECT(t, dos_free(m, block)); /* the block itself is still one */
+	dos_test_machine_free(t, m);
+}
+
+/* A process that ends gives back every block it owns, however many it made: the walk covers the whole chain. */
+static void test_memory_chain(dd_test* t)
+{
+	dos_machine* m = dos_test_machine(t);
+	if (m == NULL)
+	{
+		return;
+	}
+	uint16_t free_before = 0;
+	uint16_t largest_before = 0;
+	free_memory(m, &free_before, &largest_before);
+	static const uint8_t com[] = {0xcd, 0x20, 0x90, 0x90};
+	DD_EXPECT_OK(t, dos_machine_load_program(m, dd_view_of(com, sizeof com), dos_test_str("C:\\T.COM"),
+	                                         dos_test_str(""), NULL));
+	uint16_t largest = 0;
+	DD_EXPECT(t, dos_resize(m, m->dos.psp_segment, 0x100, &largest)); /* the program keeps 100h paragraphs */
+	/* Each zero-size block costs a paragraph for its control block, and the program owns every one of the 600. */
+	uint32_t made = 0;
+	while (made < 600 && dos_alloc(m, 0, &largest) != 0)
+	{
+		++made;
+	}
+	DD_EXPECT_EQ_U64(t, 600, made);
+	(void)dos_interrupt(m, 0x20);
+	DD_EXPECT(t, dos_machine_exited(m));
+	uint16_t free_after = 0;
+	uint16_t largest_after = 0;
+	free_memory(m, &free_after, &largest_after);
+	DD_EXPECT_EQ_U64(t, free_before, free_after); /* all of it is free again */
+	DD_EXPECT_EQ_U64(t, largest_before, largest_after);
+	dos_test_machine_free(t, m);
+}
+
+/* Loads image as C:\TEST.EXE on m: its status, with the reason in error. */
+static dd_status load_exe(dos_machine* m, dd_view_u8 image, dd_error* error)
+{
+	memset(error, 0, sizeof *error);
+	return dos_machine_load_program(m, image, dos_test_str("C:\\TEST.EXE"), dos_test_str(""), error);
+}
+
+/* The paragraphs of the program's block: from its PSP to the end PSP:0002 names. */
+static uint16_t program_paragraphs(dos_machine* m)
+{
+	const uint16_t psp = m->dos.psp_segment;
+	return (uint16_t)(dos_read16(m, psp, 2) - psp);
+}
+
+/* What mz_build writes: the extra paragraphs asked for, SS:SP and CS:IP as given, and up to four relocations as
+   (offset, segment) pairs. */
+typedef struct mz_spec
+{
+	uint16_t min_alloc;
+	uint16_t max_alloc;
+	uint16_t ss;
+	uint16_t sp;
+	uint16_t cs;
+	uint16_t ip;
+	uint16_t relocations;
+	uint16_t pairs[4][2];
+} mz_spec;
+
+/* A 64-byte MZ: a header of two paragraphs, a body of code (mov ax,0000 / mov ah,4Ch / int 21h), and the relocation
+   table at 30h. The image is two paragraphs. */
+static void mz_build(dd_slice_u8 image, const mz_spec* spec)
+{
+	memset(image.p, 0, image.len);
+	image.p[0] = 'M';
+	image.p[1] = 'Z';
+	put16(image, 0x02, 64); /* bytes in the last block */
+	put16(image, 0x04, 1);  /* blocks */
+	put16(image, 0x06, spec->relocations);
+	put16(image, 0x08, 2); /* header paragraphs */
+	put16(image, 0x0a, spec->min_alloc);
+	put16(image, 0x0c, spec->max_alloc);
+	put16(image, 0x0e, spec->ss);
+	put16(image, 0x10, spec->sp);
+	put16(image, 0x14, spec->ip);
+	put16(image, 0x16, spec->cs);
+	put16(image, 0x18, 0x30); /* the relocation table */
+	image.p[0x20] = 0xb8;
+	image.p[0x23] = 0xb4;
+	image.p[0x24] = 0x4c;
+	image.p[0x25] = 0xcd;
+	image.p[0x26] = 0x21;
+	for (uint16_t i = 0; i < spec->relocations && i < 4; ++i)
+	{
+		put16(image, 0x30 + 4u * i, spec->pairs[i][0]);
+		put16(image, 0x32 + 4u * i, spec->pairs[i][1]);
+	}
+}
+
+/* The extra paragraphs an MZ asks for over its PSP and image: the block is the minimum, or the maximum when that much
+   is free; FFFFh asks for all of the largest free block, and a maximum below the minimum is raised to it. A minimum the
+   largest free block cannot meet refuses the load, rather than taking less. */
+static void test_loader_alloc(dd_test* t)
+{
+	dos_machine* m = dos_test_machine(t);
+	if (m == NULL)
+	{
+		return;
+	}
+	uint16_t free_fresh = 0;
+	uint16_t largest_fresh = 0;
+	free_memory(m, &free_fresh, &largest_fresh);
+	uint8_t image[64];
+	const dd_slice_u8 mz = dd_slice_u8_make(image, sizeof image);
+	dd_error error;
+	mz_spec spec = {.min_alloc = 0x10, .max_alloc = 0x100, .sp = 0x100};
+
+	mz_build(mz, &spec); /* the PSP and the image take 12h paragraphs, and the maximum asks for 100h more */
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, 0x112, program_paragraphs(m));
+
+	spec.max_alloc = 0; /* no maximum: the minimum alone */
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, 0x22, program_paragraphs(m));
+
+	spec.min_alloc = 0x40; /* a maximum below the minimum is raised to it */
+	spec.max_alloc = 0x10;
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, 0x52, program_paragraphs(m));
+
+	spec.min_alloc = 0x10;
+	/* FFFFh asks for all of the largest free block, and so does a maximum past what is free. */
+	spec.max_alloc = 0xffff;
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	const uint16_t all = program_paragraphs(m);
+	DD_EXPECT(t, all > 0x8000);
+	spec.max_alloc = 0xfff0;
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, all, program_paragraphs(m));
+
+	/* A minimum of exactly what is free loads; one paragraph more is refused, and nothing is left allocated. */
+	spec.min_alloc = (uint16_t)(all - 0x12);
+	spec.max_alloc = 0;
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, all, program_paragraphs(m));
+	spec.min_alloc = (uint16_t)(all - 0x11);
+	mz_build(mz, &spec);
+	DD_EXPECT_STATUS(t, DD_LIMIT, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT(t, dos_test_contains(dd_string_cstr(error.text), "Not enough memory"));
+	uint16_t free_now = 0;
+	uint16_t largest_now = 0;
+	free_memory(m, &free_now, &largest_now);
+	DD_EXPECT_EQ_U64(t, free_fresh, free_now);
+	spec.min_alloc = 0x9000;
+	mz_build(mz, &spec);
+	DD_EXPECT_STATUS(t, DD_LIMIT, load_exe(m, dd_view_of(image, sizeof image), &error));
+	dos_test_machine_free(t, m);
+}
+
+/* Loads a parent that keeps 200h paragraphs, leaves a hole of 80h paragraphs ahead of a block of 100h it keeps, and
+   leaves everything after them free: returns the block kept. */
+static uint16_t fragment_memory(dd_test* t, dos_machine* m)
+{
+	static const uint8_t com[] = {0xcd, 0x20, 0x90, 0x90};
+	DD_EXPECT_OK(t, dos_machine_load_program(m, dd_view_of(com, sizeof com), dos_test_str("C:\\PARENT.COM"),
+	                                         dos_test_str(""), NULL));
+	uint16_t largest = 0;
+	DD_EXPECT(t, dos_resize(m, m->dos.psp_segment, 0x200, &largest));
+	const uint16_t hole = dos_alloc(m, 0x80, &largest);
+	const uint16_t kept = dos_alloc(m, 0x100, &largest);
+	DD_EXPECT(t, hole != 0 && kept != 0 && dos_free(m, hole));
+	return kept;
+}
+
+/* INT 21h AX=4B00h on the program at path, with no environment of its own and an empty tail: whether the call failed,
+   and AX, the error, when it did. A child that loads leaves the processor at its entry. */
+static bool exec_fails(dos_machine* m, const char* path, uint16_t* error)
+{
+	const dd_string name = dos_test_str(path);
+	for (size_t i = 0; i < name.len; ++i)
+	{
+		dos_write8(m, 0x2000, (uint16_t)i, name.p[i]);
+	}
+	dos_write8(m, 0x2000, (uint16_t)name.len, 0);
+	/* The parameter block at 2000:0100 names no environment, and the tail at 2000:0120, which is empty. */
+	dos_write16(m, 0x2000, 0x100, 0);
+	dos_write16(m, 0x2000, 0x102, 0x120);
+	dos_write16(m, 0x2000, 0x104, 0x2000);
+	dos_write8(m, 0x2000, 0x120, 0);
+	dos_cpu_set_ax(&m->cpu, 0x4b00);
+	dos_cpu_set_ds(&m->cpu, 0x2000);
+	dos_cpu_set_dx(&m->cpu, 0);
+	dos_cpu_set_es(&m->cpu, 0x2000);
+	dos_cpu_set_bx(&m->cpu, 0x100);
+	/* The service writes its status into an IRET frame. */
+	dos_cpu_set_ss(&m->cpu, 0x3000);
+	dos_cpu_set_sp(&m->cpu, 0x100);
+	dos_write16(m, 0x3000, 0x104, 0);
+	(void)dos_interrupt(m, 0x21);
+	*error = dos_cpu_ax(&m->cpu);
+	return (dos_read16(m, 0x3000, 0x104) & DOS_FLAG_CF) != 0;
+}
+
+/* An executable and a COM file that a parent runs get the largest free block, not the first that holds their minimum:
+   a hole ahead of the big block is passed over. An executable whose minimum no free block holds is refused, and what
+   EXEC made for it is given back. */
+static void test_loader_largest(dd_test* t)
+{
+	dos_fake_host* host = dos_fake_host_create(t);
+	dos_machine* m = dos_test_machine(t);
+	if (host != NULL && m != NULL)
+	{
+		static const uint8_t com[] = {0xcd, 0x20, 0x90, 0x90};
+		uint8_t exe[64];
+		uint8_t big[64];
+		mz_spec spec = {.min_alloc = 0x10, .max_alloc = 0xffff, .sp = 0x100};
+		mz_build(dd_slice_u8_make(exe, sizeof exe), &spec);
+		spec.min_alloc = 0x9000;
+		mz_build(dd_slice_u8_make(big, sizeof big), &spec);
+		DD_EXPECT(t, dos_fake_host_add_file(host, "C:\\CHILD.COM", dd_view_of(com, sizeof com)));
+		DD_EXPECT(t, dos_fake_host_add_file(host, "C:\\CHILD.EXE", dd_view_of(exe, sizeof exe)));
+		DD_EXPECT(t, dos_fake_host_add_file(host, "C:\\BIG.EXE", dd_view_of(big, sizeof big)));
+		const dos_host table = dos_fake_host_table(host);
+		dos_machine_set_host(m, &table);
+
+		const char* const children[] = {"C:\\CHILD.COM", "C:\\CHILD.EXE"};
+		for (size_t i = 0; i < sizeof children / sizeof children[0]; ++i)
+		{
+			const uint16_t kept = fragment_memory(t, m);
+			uint16_t error = 0;
+			DD_EXPECT(t, !exec_fails(m, children[i], &error));
+			DD_EXPECT_EQ_U64(t, 1, m->dos.exec_depth);
+			DD_EXPECT(t, m->dos.psp_segment > kept);                           /* past the hole, and the block kept */
+			DD_EXPECT_EQ_U64(t, 0x9fff, dos_read16(m, m->dos.psp_segment, 2)); /* and it has all the memory after */
+		}
+
+		(void)fragment_memory(t, m);
+		uint16_t free_before = 0;
+		uint16_t largest_before = 0;
+		free_memory(m, &free_before, &largest_before);
+		uint16_t error = 0;
+		DD_EXPECT(t, exec_fails(m, "C:\\BIG.EXE", &error));
+		DD_EXPECT_EQ_U64(t, 0x08, error); /* out of memory */
+		uint16_t free_after = 0;
+		uint16_t largest_after = 0;
+		free_memory(m, &free_after, &largest_after);
+		DD_EXPECT_EQ_U64(t, free_before, free_after);
+		DD_EXPECT_EQ_U64(t, largest_before, largest_after);
+	}
+	dos_test_machine_free(t, m);
+	dos_fake_host_destroy(host);
+}
+
+/* A relocation patches a word of the program's own block. One that straddles the block's end, lies past it, or lies in
+   the control block before it would change memory the program does not own, so the load is refused. A segment that
+   wraps past FFFFh wraps as DOS's 16-bit arithmetic does, and so can land inside the block. */
+static void test_loader_relocations(dd_test* t)
+{
+	dos_machine* m = dos_test_machine(t);
+	if (m == NULL)
+	{
+		return;
+	}
+	uint16_t free_fresh = 0;
+	uint16_t largest_fresh = 0;
+	free_memory(m, &free_fresh, &largest_fresh);
+	uint8_t image[64];
+	const dd_slice_u8 mz = dd_slice_u8_make(image, sizeof image);
+	dd_error error;
+	mz_spec spec = {.min_alloc = 0x10, .max_alloc = 0x10, .sp = 0x100};
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	const uint16_t psp = m->dos.psp_segment;
+	const uint16_t load = (uint16_t)(psp + 0x10);
+	DD_EXPECT_EQ_U64(t, 0x22, program_paragraphs(m)); /* the block ends 22h paragraphs past the PSP */
+
+	/* The block's last word, which lies inside it: applied. */
+	spec.relocations = 1;
+	spec.pairs[0][0] = 0x011e;
+	spec.pairs[0][1] = 0x0000;
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, load, dos_read16(m, (uint16_t)(psp + 0x21), 0x0e));
+
+	/* Outside the block: a word straddling its end, one past it, and one in the control block before it. */
+	static const uint16_t outside[][2] = {{0x011f, 0x0000}, {0x0200, 0x0000}, {0x0000, 0xffef}};
+	for (size_t i = 0; i < sizeof outside / sizeof outside[0]; ++i)
+	{
+		spec.pairs[0][0] = outside[i][0];
+		spec.pairs[0][1] = outside[i][1];
+		mz_build(mz, &spec);
+		DD_EXPECT_STATUS(t, DD_MALFORMED, load_exe(m, dd_view_of(image, sizeof image), &error));
+		DD_EXPECT(t, dos_test_contains(dd_string_cstr(error.text), "Corrupt MZ relocation"));
+		uint16_t free_now = 0;
+		uint16_t largest_now = 0;
+		free_memory(m, &free_now, &largest_now);
+		DD_EXPECT_EQ_U64(t, free_fresh, free_now); /* the block and the environment are given back */
+	}
+
+	/* The segment 0FFF1h plus the load wraps to the PSP's next paragraph, so the word lands inside the block. */
+	spec.pairs[0][0] = 0x0120;
+	spec.pairs[0][1] = 0xfff1;
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, load, dos_read16(m, (uint16_t)(psp + 1), 0x120));
+	dos_test_machine_free(t, m);
+}
+
+/* A stack and an entry point are segments as the processor holds them: past FFFFh they wrap, and SP is taken as the
+   header gives it. Neither need lie in the block, as DOS allows, so a header that puts them outside it still loads. */
+static void test_loader_stack(dd_test* t)
+{
+	dos_machine* m = dos_test_machine(t);
+	if (m == NULL)
+	{
+		return;
+	}
+	uint8_t image[64];
+	const dd_slice_u8 mz = dd_slice_u8_make(image, sizeof image);
+	dd_error error;
+	mz_spec spec = {.min_alloc = 0x10, .max_alloc = 0x10, .sp = 0x100};
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	const uint16_t psp = m->dos.psp_segment;
+
+	spec.ss = 0xfff0;
+	spec.sp = 0;
+	spec.cs = 0xfff2;
+	spec.ip = 5;
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, psp, dos_cpu_ss(&m->cpu)); /* FFF0h past the load wraps to the PSP */
+	DD_EXPECT_EQ_U64(t, 0, dos_cpu_sp(&m->cpu));
+	DD_EXPECT_EQ_U64(t, (uint16_t)(psp + 2), dos_cpu_cs(&m->cpu)); /* and FFF2h wraps to two paragraphs on */
+	DD_EXPECT_EQ_U64(t, 5, m->cpu.ip);
+
+	spec.ss = 0x8000; /* outside the block, where DOS would put it too */
+	spec.sp = 0x100;
+	spec.cs = 0;
+	spec.ip = 0;
+	mz_build(mz, &spec);
+	DD_EXPECT_OK(t, load_exe(m, dd_view_of(image, sizeof image), &error));
+	DD_EXPECT_EQ_U64(t, (uint16_t)(psp + 0x8010), dos_cpu_ss(&m->cpu));
+	DD_EXPECT_EQ_U64(t, 0x100, dos_cpu_sp(&m->cpu));
+	dos_test_machine_free(t, m);
+}
+
 static const dd_test_case cases[] = {
 	{"memory", test_memory},
 	{"loader", test_loader},
@@ -775,6 +1221,7 @@ static const dd_test_case cases[] = {
 	{"console_keys", test_console_keys},
 	{"psp_memory", test_psp_memory},
 	{"handles", test_handles},
+	{"rename_open", test_rename_open},
 	{"command_line", test_command_line},
 	{"command_line_more", test_command_line_more},
 	{"console_screen", test_console_screen},
@@ -784,6 +1231,13 @@ static const dd_test_case cases[] = {
 	{"redirected_input", test_redirected_input},
 	{"directory_walk", test_directory_walk},
 	{"abandoned_searches", test_abandoned_searches},
+	{"memory_fit", test_memory_fit},
+	{"memory_refused", test_memory_refused},
+	{"memory_chain", test_memory_chain},
+	{"loader_alloc", test_loader_alloc},
+	{"loader_largest", test_loader_largest},
+	{"loader_relocations", test_loader_relocations},
+	{"loader_stack", test_loader_stack},
 };
 
 const dd_test_suite dos_dos_suite = {"dos", cases, sizeof cases / sizeof cases[0]};

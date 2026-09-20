@@ -34,7 +34,8 @@ typedef struct dos_pit_channel
 	bool read_high;
 	bool latch_pending;
 	bool bcd;
-	bool gate; // power-on true
+	bool gate;  // power-on true
+	bool armed; // modes 0 and 1 signal their terminal count once per count written; false once they have
 	uint64_t start_tick;
 	uint32_t counter; // power-on 10000h: a zero reload means a full 65536 ticks
 } dos_pit_channel;

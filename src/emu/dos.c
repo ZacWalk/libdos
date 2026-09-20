@@ -20,6 +20,7 @@
 // report "Packed file is corrupt" if that calculation goes negative.
 enum
 {
+	// The chain runs from first_mcb_segment, and its last block ends at memory_top_segment: no block lies past it.
 	first_mcb_segment = 0x1000,
 	memory_top_segment = 0x9fff,
 };
@@ -126,162 +127,303 @@ static void succeed(dos_machine* s)
 	set_carry(s, false);
 }
 
+// The DOS error a host's answer stands for, so a program can tell a missing file from a missing directory or a refusal;
+// otherwise for an answer DOS has no closer error for.
+static uint8_t host_error(dd_status status, uint8_t otherwise)
+{
+	if (status == DD_NOT_FOUND)
+	{
+		return error_file_not_found;
+	}
+	if (status == DD_NOT_DIRECTORY || status == DD_TOO_LARGE)
+	{
+		return error_path_not_found;
+	}
+	if (status == DD_ACCESS_DENIED || status == DD_IS_DIRECTORY || status == DD_EXISTS || status == DD_NOT_EMPTY ||
+	    status == DD_REFUSED)
+	{
+		return error_access_denied;
+	}
+	return status == DD_LIMIT ? error_too_many_files : otherwise;
+}
+
+// As host_error, for a call on path: a file that is missing because its directory is missing is DOS's path not found.
+static uint8_t path_error(dos_machine* s, dd_status status, dd_string path, uint8_t otherwise)
+{
+	const uint8_t code = host_error(status, otherwise);
+	if (code != error_file_not_found || !dos_host_present(&s->host) || s->host.directory_exists == NULL)
+	{
+		return code;
+	}
+	size_t cut = path.len;
+	while (cut > 0 && path.p[cut - 1] != '\\')
+	{
+		--cut;
+	}
+	// The root - "C:\" - is always there.
+	if (cut <= 3)
+	{
+		return code;
+	}
+	return s->host.directory_exists(s->host.ctx, dos_string_sub(path, 0, cut - 1)) ? code : error_path_not_found;
+}
+
 // ASCII only, whatever locale the process runs in.
 static char upper(char c)
 {
 	return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
 }
 
-static uint16_t mcb_size(dos_machine* s, uint16_t mcb)
+// A block of the chain, as its control block describes it: `size` paragraphs after the control block at `segment`.
+typedef struct mcb_block
 {
-	return dos_read16(s, mcb, 3);
-}
-static uint16_t mcb_owner(dos_machine* s, uint16_t mcb)
+	uint16_t segment;
+	uint16_t owner; // the PSP that owns the block, 0 when it is free
+	uint16_t size;  // in paragraphs, the control block not counted
+	bool last;      // typed Z: the last block of the chain
+} mcb_block;
+
+// The chain is read as the processor reads conventional memory: the RAM the machine holds, and FFh where a booted
+// machine has none. Every read is below the display window and none has a side effect, so a debugger can walk it.
+static uint8_t chain_byte(const dos_machine* s, uint32_t address)
 {
-	return dos_read16(s, mcb, 1);
-}
-static uint8_t mcb_type(dos_machine* s, uint16_t mcb)
-{
-	return dos_read8(s, mcb, 0);
+	if (address < s->ram_end)
+	{
+		return s->memory[address];
+	}
+	return 0xff;
 }
 
-static void write_mcb(dos_machine* s, uint16_t mcb, uint8_t type, uint16_t owner, uint16_t size)
+static uint16_t chain_word(const dos_machine* s, uint32_t address)
 {
-	dos_write8(s, mcb, 0, type);
-	dos_write16(s, mcb, 1, owner);
-	dos_write16(s, mcb, 3, size);
+	return (uint16_t)(chain_byte(s, address) | (chain_byte(s, address + 1) << 8));
+}
+
+// Reads the control block at segment, if the chain holds one there: typed M or Z, inside conventional memory, and
+// ending within it - an M block with room left for the control block that follows. Anything else is not a block, so a
+// chain a program has damaged ends where the damage is, and every walk over it stays inside memory.
+static bool read_mcb(const dos_machine* s, uint32_t segment, mcb_block* out)
+{
+	if (segment < first_mcb_segment || segment >= memory_top_segment)
+	{
+		return false;
+	}
+	const uint32_t at = segment << 4;
+	const uint8_t type = chain_byte(s, at);
+	if (type != 'M' && type != 'Z')
+	{
+		return false;
+	}
+	const uint16_t size = chain_word(s, at + 3);
+	const uint32_t end = segment + size + 1u;
+	if (end > memory_top_segment || (type == 'M' && end == memory_top_segment))
+	{
+		return false;
+	}
+	out->segment = (uint16_t)segment;
+	out->owner = chain_word(s, at + 1);
+	out->size = size;
+	out->last = type == 'Z';
+	return true;
+}
+
+// The chain from its first block, one block at a time. The walk ends after the Z block, or at the first link that does
+// not hold. Each block lies past the one before it, so the walk cannot go round.
+typedef struct mcb_walk
+{
+	const dos_machine* s;
+	uint32_t segment; // the control block to read next
+	bool more;        // whether the chain may hold a block there
+} mcb_walk;
+
+static mcb_walk mcb_walk_start(const dos_machine* s)
+{
+	return (mcb_walk){.s = s, .segment = s->dos.first_mcb, .more = true};
+}
+
+static bool mcb_walk_next(mcb_walk* walk, mcb_block* out)
+{
+	if (!walk->more || !read_mcb(walk->s, walk->segment, out))
+	{
+		walk->more = false;
+		return false;
+	}
+	walk->more = !out->last;
+	walk->segment = (uint32_t)out->segment + out->size + 1u;
+	return true;
+}
+
+// The block whose control block is one paragraph below segment, which must be a block of the chain.
+static bool find_block(dos_machine* s, uint16_t segment, mcb_block* out)
+{
+	mcb_walk walk = mcb_walk_start(s);
+	while (mcb_walk_next(&walk, out))
+	{
+		if ((uint32_t)out->segment + 1u == (uint32_t)segment)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// The first free block of at least paragraphs, which is the one DOS gives, and the largest free block, found in one
+// walk. The largest is reported whether or not a block fits.
+static bool find_free(dos_machine* s, uint16_t paragraphs, mcb_block* fit, uint16_t* largest)
+{
+	bool found = false;
+	*largest = 0;
+	mcb_walk walk = mcb_walk_start(s);
+	mcb_block b = {0};
+	while (mcb_walk_next(&walk, &b))
+	{
+		if (b.owner != 0)
+		{
+			continue;
+		}
+		if (b.size > *largest)
+		{
+			*largest = b.size;
+		}
+		if (!found && b.size >= paragraphs)
+		{
+			*fit = b;
+			found = true;
+		}
+	}
+	return found;
+}
+
+// Sets the type, owner and size of the control block at segment, and nothing else: a block keeps its name.
+static void set_mcb(dos_machine* s, uint16_t segment, bool last, uint16_t owner, uint16_t size)
+{
+	dos_write8(s, segment, 0, (uint8_t)(last ? 'Z' : 'M'));
+	dos_write16(s, segment, 1, owner);
+	dos_write16(s, segment, 3, size);
+}
+
+// Makes a free block's control block at segment, with its name cleared.
+static void new_mcb(dos_machine* s, uint16_t segment, bool last, uint16_t size)
+{
+	set_mcb(s, segment, last, 0, size);
 	for (uint16_t i = 8; i < 16; ++i)
 	{
-		dos_write8(s, mcb, i, 0);
+		dos_write8(s, segment, i, 0);
 	}
 }
 
+// Gives the block at segment, of size paragraphs, its first paragraphs. Whatever is left becomes a free block after
+// it, typed as the block was, with a control block of its own: zero paragraphs long when the block was one paragraph
+// bigger.
+static void split_block(dos_machine* s, uint16_t segment, bool last, uint16_t size, uint16_t paragraphs, uint16_t owner)
+{
+	if (size > paragraphs)
+	{
+		new_mcb(s, (uint16_t)(segment + paragraphs + 1u), last, (uint16_t)(size - paragraphs - 1u));
+		last = false;
+		size = paragraphs;
+	}
+	set_mcb(s, segment, last, owner, size);
+}
+
+// Joins each free block with the free blocks after it, so no two lie side by side.
 static void merge_free_blocks(dos_machine* s)
 {
-	// Bounded by twice the blocks the first megabyte could hold, so a chain
-	// a program has scribbled over cannot hold DOS in a loop.
-	uint16_t mcb = s->dos.first_mcb;
-	for (uint32_t guard = 0; guard < 0x20000 && mcb_type(s, mcb) == 'M'; ++guard)
+	uint32_t segment = s->dos.first_mcb;
+	mcb_block b = {0};
+	while (read_mcb(s, segment, &b) && !b.last)
 	{
-		const uint16_t next = (uint16_t)(mcb + mcb_size(s, mcb) + 1);
-		if (mcb_owner(s, mcb) == 0 && mcb_owner(s, next) == 0)
+		const uint32_t after = (uint32_t)b.segment + b.size + 1u;
+		mcb_block next = {0};
+		if (b.owner == 0 && read_mcb(s, after, &next) && next.owner == 0)
 		{
-			const uint16_t combined = (uint16_t)(mcb_size(s, mcb) + mcb_size(s, next) + 1);
-			dos_write8(s, mcb, 0, mcb_type(s, next));
-			dos_write16(s, mcb, 3, combined);
+			set_mcb(s, b.segment, next.last, 0, (uint16_t)(b.size + next.size + 1u));
 			continue;
 		}
-		mcb = next;
+		segment = after;
 	}
 }
 
 uint16_t dos_alloc(dos_machine* s, uint16_t paragraphs, uint16_t* largest)
 {
 	merge_free_blocks(s);
-	*largest = 0;
-	uint16_t mcb = s->dos.first_mcb;
-	for (uint32_t guard = 0; guard < 0x20000; ++guard)
+	mcb_block fit = {0};
+	if (!find_free(s, paragraphs, &fit, largest))
 	{
-		const uint8_t type = mcb_type(s, mcb);
-		const uint16_t size = mcb_size(s, mcb);
-		if (mcb_owner(s, mcb) == 0)
-		{
-			if (size > *largest)
-			{
-				*largest = size;
-			}
-			if (size >= paragraphs)
-			{
-				if (size > paragraphs + 1)
-				{
-					// Split, leaving the remainder as a free block.
-					const uint16_t remainder = (uint16_t)(mcb + paragraphs + 1);
-					write_mcb(s, remainder, type, 0, (uint16_t)(size - paragraphs - 1));
-					dos_write8(s, mcb, 0, 'M');
-					dos_write16(s, mcb, 3, paragraphs);
-				}
-				dos_write16(s, mcb, 1, (uint16_t)(s->dos.psp_segment != 0 ? s->dos.psp_segment : 0x0008));
-				return (uint16_t)(mcb + 1);
-			}
-		}
-		if (type != 'M')
-		{
-			break;
-		}
-		mcb = (uint16_t)(mcb + size + 1);
+		return 0;
 	}
-	return 0;
+	split_block(s, fit.segment, fit.last, fit.size, paragraphs,
+	            (uint16_t)(s->dos.psp_segment != 0 ? s->dos.psp_segment : 0x0008));
+	return (uint16_t)(fit.segment + 1);
 }
 
 bool dos_free(dos_machine* s, uint16_t segment)
 {
-	if (segment == 0)
+	mcb_block b = {0};
+	if (!find_block(s, segment, &b))
 	{
 		return false;
 	}
-	const uint16_t mcb = (uint16_t)(segment - 1);
-	const uint8_t type = mcb_type(s, mcb);
-	if (type != 'M' && type != 'Z')
-	{
-		return false;
-	}
-	dos_write16(s, mcb, 1, 0);
+	dos_write16(s, b.segment, 1, 0);
 	merge_free_blocks(s);
 	return true;
 }
 
 bool dos_resize(dos_machine* s, uint16_t segment, uint16_t paragraphs, uint16_t* largest)
 {
-	const uint16_t mcb = (uint16_t)(segment - 1);
-	const uint8_t type = mcb_type(s, mcb);
-	if (type != 'M' && type != 'Z')
+	mcb_block b = {0};
+	if (!find_block(s, segment, &b))
 	{
 		return false;
 	}
-
-	const uint16_t size = mcb_size(s, mcb);
-	*largest = size;
-	if (paragraphs == size)
+	*largest = b.size;
+	if (paragraphs == b.size)
 	{
 		return true;
 	}
-
-	if (paragraphs < size)
+	if (paragraphs < b.size)
 	{
-		const uint16_t remainder = (uint16_t)(mcb + paragraphs + 1);
-		write_mcb(s, remainder, type, 0, (uint16_t)(size - paragraphs - 1));
-		dos_write8(s, mcb, 0, 'M');
-		dos_write16(s, mcb, 3, paragraphs);
+		split_block(s, b.segment, b.last, b.size, paragraphs, b.owner);
 		merge_free_blocks(s);
 		return true;
 	}
 
-	// Growing only works into the free block immediately above.
-	if (type != 'M')
+	// Growing takes the free block just above, and the last block of the chain has none above it.
+	mcb_block next = {0};
+	if (b.last || !read_mcb(s, (uint32_t)b.segment + b.size + 1u, &next) || next.owner != 0)
 	{
 		return false;
 	}
-	const uint16_t next = (uint16_t)(mcb + size + 1);
-	if (mcb_owner(s, next) != 0)
-	{
-		return false;
-	}
-	const uint16_t available = (uint16_t)(size + mcb_size(s, next) + 1);
+	const uint16_t available = (uint16_t)(b.size + next.size + 1u);
 	*largest = available;
 	if (available < paragraphs)
 	{
 		return false;
 	}
-	dos_write8(s, mcb, 0, mcb_type(s, next));
-	dos_write16(s, mcb, 3, available);
-	if (available > paragraphs + 1)
-	{
-		const uint16_t remainder = (uint16_t)(mcb + paragraphs + 1);
-		write_mcb(s, remainder, mcb_type(s, mcb), 0, (uint16_t)(available - paragraphs - 1));
-		dos_write8(s, mcb, 0, 'M');
-		dos_write16(s, mcb, 3, paragraphs);
-	}
+	split_block(s, b.segment, next.last, available, paragraphs, b.owner);
 	return true;
+}
+
+void dos_free_memory(const dos_machine* s, uint16_t* free_paragraphs, uint16_t* largest)
+{
+	uint32_t total = 0;
+	uint16_t biggest = 0;
+	mcb_walk walk = mcb_walk_start(s);
+	mcb_block b = {0};
+	while (mcb_walk_next(&walk, &b))
+	{
+		if (b.owner == 0)
+		{
+			total += b.size;
+			if (b.size > biggest)
+			{
+				biggest = b.size;
+			}
+		}
+	}
+	// The blocks lie in conventional memory, each with its control block, so their sizes sum to less than 9000h.
+	*free_paragraphs = (uint16_t)total;
+	*largest = biggest;
 }
 
 dd_string dos_resolve_path(dos_machine* s, dd_string input, dd_slice_u8 out)
@@ -865,7 +1007,7 @@ static void build_psp(dos_machine* s, uint16_t psp, uint16_t environment, uint16
 // was given, which the C runtime sizes its data segment and heap from.
 static void finish_psp(dos_machine* s, uint16_t psp, uint16_t environment, uint16_t parent, dd_string command_line)
 {
-	build_psp(s, psp, environment, (uint16_t)(psp + mcb_size(s, (uint16_t)(psp - 1))), command_line);
+	build_psp(s, psp, environment, (uint16_t)(psp + dos_read16(s, (uint16_t)(psp - 1), 3)), command_line);
 	dos_write16(s, (uint16_t)(environment - 1), 1, psp);
 	dos_write16(s, (uint16_t)(psp - 1), 1, psp);
 	if (parent != 0)
@@ -920,14 +1062,20 @@ void dos_reset(dos_machine* s)
 	s->dos.config = config;
 
 	s->dos.first_mcb = first_mcb_segment;
-	write_mcb(s, first_mcb_segment, 'Z', 0, (uint16_t)(memory_top_segment - first_mcb_segment - 1));
+	new_mcb(s, first_mcb_segment, true, (uint16_t)(memory_top_segment - first_mcb_segment - 1));
 	set_up_standard_handles(s);
 	s->dos.dta = 0x80;
 }
 
-// Reports why a program would not load, after giving back the environment it had made.
-static bool load_failed(dos_machine* s, uint16_t environment, dd_error* error, dd_status status, const char* message)
+// Reports why a program would not load, after giving back what it had taken: its block and its environment, where it
+// took them (0 where it has none yet).
+static bool load_failed(dos_machine* s, uint16_t environment, uint16_t block, dd_error* error, dd_status status,
+                        const char* message)
 {
+	if (block != 0)
+	{
+		dos_free(s, block);
+	}
 	if (environment != 0)
 	{
 		dos_free(s, environment);
@@ -1007,28 +1155,64 @@ static bool read_relocation(dd_reader* table, uint16_t* offset, uint16_t* segmen
 	return !table->failed;
 }
 
+// The block a program loads into, which DOS gives an executable and a COM file alike. Its base is the PSP and the
+// image's paragraphs, and the header asks for at least min_extra more and up to max_extra. A max_extra of FFFFh takes
+// the whole of the largest free block; any other value, 0 included, takes base + max_extra, cut to what is free. The
+// block is never smaller than base + min_extra, so a minimum the largest free block cannot meet refuses the load rather
+// than taking less. As DOS allocates, the block is the first free block that holds the size chosen.
+static bool load_block(dos_machine* s, uint32_t base, uint32_t min_extra, uint32_t max_extra, uint16_t* block,
+                       uint16_t* paragraphs)
+{
+	merge_free_blocks(s);
+	uint16_t free_paragraphs = 0;
+	uint16_t largest = 0;
+	dos_free_memory(s, &free_paragraphs, &largest);
+	const uint32_t need = base + min_extra;
+	if (need > largest)
+	{
+		return false;
+	}
+	uint32_t want = max_extra == 0xffffu ? largest : base + max_extra;
+	if (want > largest)
+	{
+		want = largest;
+	}
+	if (want < need)
+	{
+		want = need;
+	}
+	*paragraphs = (uint16_t)want;
+	*block = dos_alloc(s, *paragraphs, &largest);
+	return *block != 0;
+}
+
+// Whether the word at address lies whole within the block of paragraphs at block.
+static bool word_in_block(uint32_t address, uint16_t block, uint16_t paragraphs)
+{
+	const uint32_t start = (uint32_t)block * 16u;
+	const uint32_t end = ((uint32_t)block + paragraphs) * 16u;
+	return address >= start && address + 2u <= end;
+}
+
 // Loads a program image into a fresh block of memory and points the CPU at
 // its entry. Used both for the first program and for INT 21h AH=4Bh, where
 // `parent` is the PSP the child inherits its handles from.
 static bool load_image(dos_machine* s, dd_view_u8 image, dd_string program_path, dd_string command_line,
                        uint16_t environment_source, uint16_t parent, dd_error* error)
 {
-	uint16_t environment = 0;
-
 	if (image.len < 4)
 	{
-		return load_failed(s, environment, error, DD_MALFORMED, "File is too small to be a DOS program");
+		return load_failed(s, 0, 0, error, DD_MALFORMED, "File is too small to be a DOS program");
 	}
 
 	set_text(dd_slice_of(s->dos.program_path, sizeof s->dos.program_path), program_path);
 
 	// The environment gets its own block, as DOS does, so a program can free
 	// it and can walk back to it through the PSP.
-	uint16_t largest = 0;
-	environment = make_environment(s, environment_source, program_path);
+	const uint16_t environment = make_environment(s, environment_source, program_path);
 	if (environment == 0)
 	{
-		return load_failed(s, environment, error, DD_LIMIT, "Out of memory building the environment");
+		return load_failed(s, 0, 0, error, DD_LIMIT, "Out of memory building the environment");
 	}
 	s->dos.environment_segment = environment;
 
@@ -1037,13 +1221,13 @@ static bool load_image(dos_machine* s, dd_view_u8 image, dd_string program_path,
 		mz_header h;
 		if (!read_mz_header(image, &h))
 		{
-			return load_failed(s, environment, error, DD_MALFORMED, "Truncated MZ header");
+			return load_failed(s, environment, 0, error, DD_MALFORMED, "Truncated MZ header");
 		}
 		const uint32_t image_length = mz_image_length(&h, image.len);
 		const uint32_t header_length = (uint32_t)h.header_paragraphs * 16;
 		if (header_length > image_length)
 		{
-			return load_failed(s, environment, error, DD_MALFORMED, "Corrupt MZ header");
+			return load_failed(s, environment, 0, error, DD_MALFORMED, "Corrupt MZ header");
 		}
 		const uint32_t body = image_length - header_length;
 		dd_reader program = dd_reader_make(image);
@@ -1051,36 +1235,18 @@ static bool load_image(dos_machine* s, dd_view_u8 image, dd_string program_path,
 		const dd_view_u8 code = dd_read_bytes(&program, body);
 		if (program.failed)
 		{
-			return load_failed(s, environment, error, DD_MALFORMED, "Corrupt MZ header");
+			return load_failed(s, environment, 0, error, DD_MALFORMED, "Corrupt MZ header");
 		}
 
 		const uint32_t base_paragraphs = 0x10u + ((body + 15u) / 16u);
-		const uint32_t min_paragraphs = base_paragraphs + h.min_alloc;
-		if (min_paragraphs > 0xffffu)
+		uint16_t block = 0;
+		uint16_t paragraphs = 0;
+		if (!load_block(s, base_paragraphs, h.min_alloc, h.max_alloc, &block, &paragraphs))
 		{
-			return load_failed(s, environment, error, DD_LIMIT, "Not enough memory to load the program");
+			return load_failed(s, environment, 0, error, DD_LIMIT, "Not enough memory to load the program");
 		}
-		uint16_t paragraphs = (uint16_t)min_paragraphs;
-		uint16_t block = dos_alloc(s, paragraphs, &largest);
-		if (block == 0 && (uint32_t)largest > base_paragraphs)
-		{
-			paragraphs = largest;
-			block = dos_alloc(s, paragraphs, &largest);
-		}
-		if (block == 0)
-		{
-			return load_failed(s, environment, error, DD_LIMIT, "Not enough memory to load the program");
-		}
-		if (h.max_alloc >= largest && largest > paragraphs)
-		{
-			dos_resize(s, block, largest, &largest);
-		}
-
 		const uint16_t psp = block;
 		const uint16_t load = (uint16_t)(psp + 0x10);
-		s->dos.psp_segment = psp;
-		s->dos.image_segment = load;
-		s->dos.image_bytes = body;
 
 		for (uint32_t i = 0; i < code.len; ++i)
 		{
@@ -1088,7 +1254,8 @@ static bool load_image(dos_machine* s, dd_view_u8 image, dd_string program_path,
 		}
 
 		// The entries the file holds are applied; DOS reads no further than
-		// the file.
+		// the file. Each word must lie in the program's own block: one outside
+		// it would change another block's control block, or the vectors.
 		dd_reader table = dd_reader_make(image);
 		dd_read_seek(&table, h.relocation_table);
 		uint16_t offset = 0;
@@ -1096,9 +1263,16 @@ static bool load_image(dos_machine* s, dd_view_u8 image, dd_string program_path,
 		for (uint16_t i = 0; i < h.relocations && read_relocation(&table, &offset, &segment); ++i)
 		{
 			const uint32_t address = dos_linear_address((uint16_t)(load + segment), offset);
+			if (!word_in_block(address, block, paragraphs))
+			{
+				return load_failed(s, environment, block, error, DD_MALFORMED, "Corrupt MZ relocation");
+			}
 			dos_mem_write16(s, address, (uint16_t)(dos_mem_read16(s, address) + load));
 		}
 
+		s->dos.psp_segment = psp;
+		s->dos.image_segment = load;
+		s->dos.image_bytes = body;
 		finish_psp(s, psp, environment, parent, command_line);
 
 		dos_cpu_state* c = &s->cpu;
@@ -1115,25 +1289,16 @@ static bool load_image(dos_machine* s, dd_view_u8 image, dd_string program_path,
 	{
 		if (image.len > 0xff00)
 		{
-			return load_failed(s, environment, error, DD_MALFORMED, "COM file is larger than a single segment");
+			return load_failed(s, environment, 0, error, DD_MALFORMED, "COM file is larger than a single segment");
 		}
 
-		const uint16_t min_paragraphs = (uint16_t)(0x10 + ((image.len + 15) / 16) + 2);
-		uint16_t paragraphs = 0x1000;
-		uint16_t block = dos_alloc(s, paragraphs, &largest);
-		if (block == 0 && largest >= min_paragraphs)
+		// A COM takes the largest free block, as an executable asking for all of it does, with its stack at the top.
+		const uint32_t base_paragraphs = 0x10u + (uint32_t)((image.len + 15u) / 16u);
+		uint16_t block = 0;
+		uint16_t paragraphs = 0;
+		if (!load_block(s, base_paragraphs, 2, 0xffffu, &block, &paragraphs))
 		{
-			paragraphs = largest;
-			block = dos_alloc(s, paragraphs, &largest);
-		}
-		if (block == 0)
-		{
-			return load_failed(s, environment, error, DD_LIMIT, "Not enough memory to load the program");
-		}
-		if (largest > paragraphs)
-		{
-			dos_resize(s, block, largest, &largest);
-			paragraphs = largest;
+			return load_failed(s, environment, 0, error, DD_LIMIT, "Not enough memory to load the program");
 		}
 
 		const uint16_t psp = block;
@@ -1182,19 +1347,14 @@ bool dos_load_program(dos_machine* s, dd_view_u8 image, dd_string program_path, 
 // Releases every block a process owns, which is what happens when it ends.
 static void free_owned_memory(dos_machine* s, uint16_t owner)
 {
-	uint16_t mcb = s->dos.first_mcb;
-	for (uint32_t guard = 0; guard < 512; ++guard)
+	mcb_walk walk = mcb_walk_start(s);
+	mcb_block b = {0};
+	while (mcb_walk_next(&walk, &b))
 	{
-		const uint8_t type = mcb_type(s, mcb);
-		if (mcb_owner(s, mcb) == owner)
+		if (b.owner == owner)
 		{
-			dos_write16(s, mcb, 1, 0);
+			dos_write16(s, b.segment, 1, 0);
 		}
-		if (type != 'M')
-		{
-			break;
-		}
-		mcb = (uint16_t)(mcb + mcb_size(s, mcb) + 1);
 	}
 	merge_free_blocks(s);
 }
@@ -1549,11 +1709,11 @@ static void file_functions(dos_machine* s)
 		}
 		const uint8_t attributes = (uint8_t)(dos_cpu_cx(c) & 0x27);
 		uint8_t file = DOS_NO_FILE;
-		const bool opened = create ? dos_open_file(s, name, DOS_OPEN_READ_WRITE, true, false, attributes, &file)
-		                           : dos_open_file(s, name, open_access(dos_cpu_al(c)), false, false, 0, &file);
-		if (!opened)
+		const dd_status opened = create ? dos_open_file(s, name, DOS_OPEN_READ_WRITE, true, false, attributes, &file)
+		                                : dos_open_file(s, name, open_access(dos_cpu_al(c)), false, false, 0, &file);
+		if (opened != DD_OK)
 		{
-			fail(s, (uint8_t)(create ? error_access_denied : error_file_not_found));
+			fail(s, path_error(s, opened, name, (uint8_t)(create ? error_access_denied : error_file_not_found)));
 			return;
 		}
 		if (!create)
@@ -1679,9 +1839,15 @@ static void file_functions(dos_machine* s)
 	case 0x41: // delete
 	{
 		const dd_string name = read_dos_path(s, dos_cpu_ds(c), dos_cpu_dx(c), true, dd_slice_of(path, sizeof path));
-		if (name.len == 0 || !dos_host_present(&s->host) || s->host.file_delete(s->host.ctx, name) != DD_OK)
+		if (name.len == 0 || !dos_host_present(&s->host))
 		{
 			fail(s, error_file_not_found);
+			return;
+		}
+		const dd_status deleted = s->host.file_delete(s->host.ctx, name);
+		if (deleted != DD_OK)
+		{
+			fail(s, path_error(s, deleted, name, error_file_not_found));
 			return;
 		}
 		succeed(s);
@@ -1874,11 +2040,18 @@ static void file_functions(dos_machine* s)
 		{
 			target = read_dos_path(s, dos_cpu_es(c), dos_cpu_di(c), true, dd_slice_of(to, sizeof to));
 		}
-		if (target.len == 0 || !dos_host_present(&s->host) || s->host.file_rename(s->host.ctx, from, target) != DD_OK)
+		if (target.len == 0 || !dos_host_present(&s->host))
 		{
 			fail(s, error_file_not_found);
 			return;
 		}
+		const dd_status renamed = s->host.file_rename(s->host.ctx, from, target);
+		if (renamed != DD_OK)
+		{
+			fail(s, path_error(s, renamed, from, error_file_not_found));
+			return;
+		}
+		dos_rename_open_files(s, from, target);
 		succeed(s);
 		return;
 	}
@@ -1963,25 +2136,25 @@ void dos_release_file(dos_machine* s, uint8_t file)
 }
 
 // Opens a file on the host as dos_open_file asks: created, opened, or for appending opened to read and write - then as
-// asked, then created - and left at its end, over a ^Z that ends it.
-static bool open_on_host(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append,
-                         uint8_t attributes, uint32_t* handle)
+// asked, then created - and left at its end, over a ^Z that ends it. The host's answer to the last way tried.
+static dd_status open_on_host(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append,
+                              uint8_t attributes, uint32_t* handle)
 {
 	const dos_host* h = &s->host;
 	// Appending reads the last byte, so the file is opened for both.
-	bool open = create ? h->file_create(h->ctx, path, attributes, handle) == DD_OK
-	                   : h->file_open(h->ctx, path, append ? DOS_OPEN_READ_WRITE : access, handle) == DD_OK;
-	if (!open && append)
+	dd_status status = create ? h->file_create(h->ctx, path, attributes, handle)
+	                          : h->file_open(h->ctx, path, append ? DOS_OPEN_READ_WRITE : access, handle);
+	if (status != DD_OK && append)
 	{
-		open = h->file_open(h->ctx, path, access, handle) == DD_OK;
+		status = h->file_open(h->ctx, path, access, handle);
 	}
-	if (!open && append)
+	if (status != DD_OK && append)
 	{
-		open = h->file_create(h->ctx, path, attributes, handle) == DD_OK;
+		status = h->file_create(h->ctx, path, attributes, handle);
 	}
-	if (!open)
+	if (status != DD_OK)
 	{
-		return false;
+		return status;
 	}
 	if (append)
 	{
@@ -2002,16 +2175,16 @@ static bool open_on_host(dos_machine* s, dd_string path, dos_open_access access,
 			(void)h->file_seek(h->ctx, *handle, 0, DOS_SEEK_END, &at);
 		}
 	}
-	return true;
+	return DD_OK;
 }
 
-bool dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append, uint8_t attributes,
-                   uint8_t* file)
+dd_status dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append,
+                        uint8_t attributes, uint8_t* file)
 {
 	uint8_t slot = DOS_NO_FILE;
 	if (!allocate_file(s, &slot))
 	{
-		return false;
+		return DD_LIMIT;
 	}
 	dos_file* entry = &s->dos.files[slot];
 	reset_file(entry);
@@ -2019,9 +2192,14 @@ bool dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool 
 	if (device == DOS_DEVICE_NONE)
 	{
 		uint32_t handle = 0;
-		if (!dos_host_present(&s->host) || !open_on_host(s, path, access, create, append, attributes, &handle))
+		if (!dos_host_present(&s->host))
 		{
-			return false;
+			return DD_UNSUPPORTED;
+		}
+		const dd_status status = open_on_host(s, path, access, create, append, attributes, &handle);
+		if (status != DD_OK)
+		{
+			return status;
 		}
 		entry->host_handle = handle;
 		entry->host_open = true;
@@ -2031,7 +2209,42 @@ bool dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool 
 	entry->references = 1;
 	set_text(dd_slice_of(entry->path, sizeof entry->path), path);
 	*file = slot;
-	return true;
+	return DD_OK;
+}
+
+void dos_rename_open_files(dos_machine* s, dd_string from, dd_string to)
+{
+	if (from.len == 0)
+	{
+		return;
+	}
+	for (size_t i = 0; i < DOS_MAX_FILES; ++i)
+	{
+		dos_file* entry = &s->dos.files[i];
+		if (entry->references == 0 || entry->device != DOS_DEVICE_NONE)
+		{
+			continue;
+		}
+		const dd_string name = stored_text(dd_view_of(entry->path, sizeof entry->path));
+		if (name.len < from.len)
+		{
+			continue;
+		}
+		bool same = true;
+		for (size_t j = 0; same && j < from.len; ++j)
+		{
+			same = upper((char)name.p[j]) == upper((char)from.p[j]);
+		}
+		if (!same || (name.len > from.len && name.p[from.len] != '\\'))
+		{
+			continue;
+		}
+		char renamed[sizeof entry->path] = {0};
+		dos_string_buf text = dos_string_buf_make(dd_slice_of(renamed, sizeof renamed));
+		dos_string_buf_add(&text, to);
+		dos_string_buf_add(&text, dos_string_sub(name, from.len, name.len - from.len));
+		set_text(dd_slice_of(entry->path, sizeof entry->path), stored_text(dd_view_of(renamed, sizeof renamed)));
+	}
 }
 
 bool dos_read_handle(dos_machine* s, uint16_t handle, dd_slice_u8 data, size_t* count)
@@ -2954,7 +3167,7 @@ bool dos_interrupt(dos_machine* s, uint8_t vector)
 			}
 			const uint8_t attributes = (uint8_t)(dos_cpu_cx(c) & 0x27);
 			uint8_t file = DOS_NO_FILE;
-			if (!dos_open_file(s, resolved, DOS_OPEN_READ_WRITE, true, false, attributes, &file))
+			if (dos_open_file(s, resolved, DOS_OPEN_READ_WRITE, true, false, attributes, &file) != DD_OK)
 			{
 				break;
 			}

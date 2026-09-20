@@ -643,33 +643,7 @@ void dos_debug_capture(const dos_machine* s, dos_debug_state* out)
 		}
 	}
 
-	out->free_paragraphs = 0;
-	out->largest_block = 0;
-	uint16_t mcb = s->dos.first_mcb;
-	for (uint32_t guard = 0; guard < 256 && mcb != 0; ++guard)
-	{
-		const uint32_t base = (uint32_t)mcb << 4;
-		if (base + 16 >= DOS_MEMORY_SIZE)
-		{
-			break;
-		}
-		const uint8_t type = s->memory[base];
-		const uint16_t owner = (uint16_t)(s->memory[base + 1] | (s->memory[base + 2] << 8));
-		const uint16_t size = (uint16_t)(s->memory[base + 3] | (s->memory[base + 4] << 8));
-		if (owner == 0)
-		{
-			out->free_paragraphs = (uint16_t)(out->free_paragraphs + size);
-			if (size > out->largest_block)
-			{
-				out->largest_block = size;
-			}
-		}
-		if (type != 'M')
-		{
-			break;
-		}
-		mcb = (uint16_t)(mcb + size + 1);
-	}
+	dos_free_memory(s, &out->free_paragraphs, &out->largest_block);
 
 	out->timer_ticks = s->bios.ticks;
 	out->timer_reload = s->pit.channel[0].reload;

@@ -1108,6 +1108,7 @@ static void mounted(dui_app* a)
 	log_line(line);
 	stop_audio(a);
 	dui_clear_queues(a);
+	dui_end_waits(a);
 	dos_machine_start_shell(a->machine);
 	if (a->sound_on)
 	{
@@ -1248,6 +1249,7 @@ void dui_reset(dui_app* a)
 	/* Back to a prompt the user can see and type at, as opening a folder does: a paused machine would keep showing the
 	   old picture under a title that says command prompt. */
 	dui_clear_queues(a);
+	dui_end_waits(a);
 	dos_machine_start_shell(a->machine);
 	dui_set_paused(a, false);
 	dui_update_title(a);

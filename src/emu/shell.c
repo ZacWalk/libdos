@@ -156,26 +156,7 @@ static void command_mem(dos_machine* s)
 {
 	uint16_t largest = 0;
 	uint16_t free_paragraphs = 0;
-	uint16_t mcb = s->dos.first_mcb;
-	for (uint32_t guard = 0; guard < 256; ++guard)
-	{
-		const uint8_t type = dos_read8(s, mcb, 0);
-		const uint16_t owner = dos_read16(s, mcb, 1);
-		const uint16_t size = dos_read16(s, mcb, 3);
-		if (owner == 0)
-		{
-			free_paragraphs = (uint16_t)(free_paragraphs + size);
-			if (size > largest)
-			{
-				largest = size;
-			}
-		}
-		if (type != 'M')
-		{
-			break;
-		}
-		mcb = (uint16_t)(mcb + size + 1);
-	}
+	dos_free_memory(s, &free_paragraphs, &largest);
 	char text[96] = {0};
 	snprintf(text, sizeof text, "%6" PRIu32 " bytes total conventional memory", 640u * 1024);
 	write_line(s, stored_text(dd_view_of(text, sizeof text)));
