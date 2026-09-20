@@ -19,9 +19,10 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
-  run           Build Release and launch dui
+  asan          Build Debug with AddressSanitizer and run CTest
+  run           Build Release and launch dui (CPU default; -gpu or -cpu)
   bench         Build Release, compile and benchmark a DOS C program via demu
-  xtree         Build Release, compile examples/xtree/ and launch in dui
+  xtree         Build Release, compile examples/xtree/ with demu and launch it in dui
   clean         Remove build directories for this OS
   fmt           Run clang-format on repo sources
   help          Show this help
@@ -38,6 +39,19 @@ test_cfg() {
     cfg=$1; shift
     build_cfg "$cfg"
     ctest --preset "$os-$cfg" "$@"
+}
+
+# dui: exe/dui, or on macOS the program in its bundle, exe/dui.app.
+run_dui() {
+    dui=./exe/dui
+    if [ "$os" = macos ]; then
+        dui=./exe/dui.app/Contents/MacOS/dui
+    fi
+    if [ ! -x "$dui" ]; then
+        echo "$dui is not built: ./dd release builds it." >&2
+        exit 1
+    fi
+    exec "$dui" "$@"
 }
 
 run_bench() {
@@ -62,7 +76,7 @@ run_xtree() {
         esac
     fi
     ./exe/demu --cc examples/xtree/xtree.c examples/xtree/dosio.c examples/xtree/tree.c examples/xtree/screen.c examples/xtree/ops.c --stack 3072 "$@" -o exe/XTREE.EXE
-    exec ./exe/dui -r "$dir" exe/XTREE.EXE
+    run_dui -r "$dir" exe/XTREE.EXE
 }
 
 cmd="${1:-}"
@@ -79,11 +93,16 @@ case "$cmd" in
     test)         test_cfg debug "$@" && test_cfg release "$@" ;;
     test-debug)   test_cfg debug "$@" ;;
     test-release) test_cfg release "$@" ;;
-    run)          build_cfg release && exec "./exe/dui" "$@" ;;
+    asan)         test_cfg asan "$@" ;;
+    run)          build_cfg release && run_dui "$@" ;;
     bench)        run_bench "$@" ;;
     xtree)        run_xtree "$@" ;;
     clean)        rm -rf "build/$os-debug" "build/$os-release" ;;
-    fmt)          find include src tests -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' -o -name '*.mm' \) -print0 2>/dev/null | xargs -0 -r clang-format -i ;;
+    fmt)          find include src tests apps/demu apps/dimg apps/dui \
+                      -path tests/dos -prune -o \
+                      -type f \( -name '*.h' -o -name '*.c' \) \
+                      ! -path include/dd.h ! -path tests/dd_test.h ! -path src/emu/rom-font.c \
+                      -exec clang-format -i {} + ;;
     *)
         echo "Unknown command: $cmd" >&2
         echo "" >&2

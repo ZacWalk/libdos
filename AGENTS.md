@@ -1,163 +1,95 @@
-# libdos Repository Guidance
+# libdos
 
-libdos is a C++23 DOS program emulator and the tools built on it - demu, dui
-and dimg - for Windows, Linux and macOS, with a DOS shell in C that demu compiles with
-ddc. The [README](README.md) introduces it.
+libdos (`dos_`) emulates a PC for DOS programs in C17 on Windows, Linux and macOS. It supplies a folder host on
+libdesktop's `sys`, demu with embedded ddc, dimg for disk images, and dui for the windowed machine. Shared rules
+are in [dd's docs](../dd/README.md).
 
-| Read | Before |
-|---|---|
-| [docs/design.md](docs/design.md) | changing anything in `src/emu/`: what is and is not emulated, what each directory holds, the callback opcode, the mapping-not-emulating boundary, the plane interleave and the invariants that hold the design together |
-| [docs/dos-programs.md](docs/dos-programs.md) | writing C for DOS - `examples/`, `dos/` - or changing how demu calls ddc |
-| [docs/building.md](docs/building.md) | building and testing, on Windows and on Linux |
-| [docs/tools.md](docs/tools.md) | running, booting and debugging a program, and what demu, dui and dimg do |
-| [docs/mcp.md](docs/mcp.md) | dui's MCP server: registration, tools, tiers and tests |
+## Commands
 
-## Project Boundaries
+Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./dd <command>` on Linux and macOS.
 
-- `src/emu/` is platform independent. No `windows.h` or other operating system
-  header, no `wchar_t` in new API, no file-system access, no threads.
-- The library takes bytes and returns bytes. Reading files is the host's job,
-  through `host_services` in `src/emu/host.h` - and in boot mode through the
-  `block_device`s in `src/emu/block-device.h` a host attaches as drives.
-- `apps/dui/` (dui) gets its window, drawn menu, input, audio, dialogs and file
-  paths from libdesktop and calls no operating system directly. Nothing
-  Win32-shaped may go into libdesktop to make it easier; see that repo's rules.
-- `src/host/`, `apps/demu/` (demu) and `apps/dimg/` (dimg) own what is left of
-  the operating system: the file system and the console, on Windows and on
-  Linux. The folder host, `src/host/folder-host.cpp`, is shared by dui and demu;
-  demu's program runner adds the terminal (`apps/demu/terminal-win32.cpp` or
-  `apps/demu/terminal-posix.cpp`), the fixed date and LIB's stand-in on top of
-  it, and its boot mode the disk image files and the script of steps.
-- `src/host/folder-host.h` exposes no operating system headers or handles. Its
-  native files and the rest live in the implementation, so including it from
-  dui does not pull the SDK across the GUI boundary. `host_header_boundary`
-  checks this independently of the emulator suite.
-- demu compiles C for DOS with ddc, linked as its library `ddc::core` and
-  pinned in `cmake/dd-dependencies.json`. ddc opens no files: demu hands it
-  the sources and what they include through a `DdcSources` in
-  `apps/demu/main.cpp`, the way a host supplies the drive. ddc is changed in
-  its own repository, under its own rules, and owns the C it accepts
-  ([its docs/dos.md](https://github.com/ZacWalk/ddc/blob/main/docs/dos.md)).
-- `src/disk/` is platform independent as well and opens no files either: a
-  caller hands in the boot code and the files' bytes, and a `disk_sink` or
-  `disk_source` for the sectors. The files are `apps/dimg/`'s.
-- `examples/` and `dos/` are C for the emulated machine, not for the host. ddc
-  compiles them, so they use the C it accepts for DOS - no floating point at
-  run time and no structure passed by value - against the headers and the
-  library in `dos/` ([docs/dos-programs.md](docs/dos-programs.md)).
-- When dui or demu needs a new capability, expose a platform-neutral operation
-  from `machine.h` rather than reaching into `machine_state`.
+| Task | Command |
+| --- | --- |
+| Build Debug and Release | `.\dd.ps1 build` (`debug` or `release` for one) |
+| Test, headless | `.\dd.ps1 test-debug` (`test-release`, `test` for both) |
+| One CTest suite | `ctest --preset debug -R libdos-disk` (`linux-debug` or `macos-debug` elsewhere) |
+| One case | `.\build\debug\libdos_tests.exe --data .\build\debug\dos-programs dos.command_line` |
+| Sanitizers | `.\dd.ps1 asan` |
+| Format | `.\dd.ps1 fmt`, and `clang-format -i` on what you changed in `examples/` and `dos/` |
+| Run dui | `.\dd.ps1 run` (`-gpu`, `-cpu` pass through) |
+| Time ddc's code | `.\dd.ps1 bench [<file.c>] [<options>]`: `demu --ccbench`, on `examples\bench\bench.c` by default |
+| XTree in dui | `.\dd.ps1 xtree [<folder>]`: compiles `examples\xtree\` to `exe\XTREE.EXE`, runs it on the folder |
+| What ddc makes | `.\tools\ddc-fingerprint.ps1` (`-Save` records it; `-Release` runs `exe\demu.exe`, not `demu-d.exe`) |
+| Analysis | `..\tools\analyze.ps1 -Project libdos` (`-Tidy` adds `.clang-tidy`) |
 
-### The host
+Test runners take `--list` and `suite.case` globs, e.g. `.\build\debug\libdos_tests.exe --data .\build\debug\dos-programs "disk.*"`.
+demu, dimg and dui go to `exe\`, with `-d` for Debug ([building](docs/building.md)).
 
-The folder host is standard C++ - `<filesystem>`, `<chrono>` - plus one small
-file for each system behind `src/host/host-os.h`: `host-win32.cpp` and
-`host-posix.cpp` open files the way DOS without SHARE opens them, keep the
-attributes the C++ library has no word for, and give local time. A port to
-another system is another such file, never a dependency on the desktop UI
-layer, which would pull its entry-point details into demu. What DOS sees of a
-folder is Windows' behaviour - 8.3 names in upper case found whatever their
-case, Windows-style aliases for long names, FindFirstFile's wildcards and its
-listing order, the attributes - described in
-[docs/design.md](docs/design.md#the-folder-host) and pinned by
-`test_folder_host` against a real folder: a change to it starts from that
-test, on both systems.
+## Layout
 
-## Coding Guidelines
+- `include/libdos/` is the public ABI; `src/emu/machine-state.h` holds the entire emulated PC, and
+  `src/emu/dos.c` and `src/emu/command.c` implement mapped DOS and COMMAND.COM built-ins.
+- `dos/include/` and `dos/lib/` serve DOS builds; `examples/` and `tests/dos/` are guest code except for
+  the native host in `examples/embedding/`.
+- `tests/suites.h` and `tests/folder_suites.h` list the suites; `tests/fake_host.c` supplies an in-memory host.
+- See [the source map](docs/design.md#where-this-lives) for machine and app implementation files.
 
-- C++23, existing naming (`snake_case` types and functions).
-- `.clang-format` is the layout: tabs, Allman braces, 120 columns. It covers
-  the C that ddc compiles - `examples/` and `dos/` - as well, since layout does
-  not change what ddc emits (`tools/ddc-fingerprint.ps1` checks). Visual
-  Studio installs clang-format in `VC\Tools\Llvm\x64\bin`;
-  `.\dd.ps1 fmt` finds it only on PATH and formats `include`, `src` and
-  `tests`, which here covers all three libraries under `src/`, so run
-  `clang-format -i` on `apps/`, `examples/` and `dos/` too.
-  `.clang-format-ignore` keeps it off `src/emu/rom-font.cpp` and dd's
-  templates, and a table laid out by hand - opcode rows, BIOS and keyboard
-  data, a run of one-line dispatches - is fenced with `// clang-format off` and
-  `// clang-format on`.
-- Every target compiles without warnings, at `/W4` with MSVC and at `-Wall
-  -Wextra` with GCC, and `.clang-tidy` names the bug-finding and performance
-  checks the code is kept clean against. A deliberate exception is a
-  `NOLINT(check): reason` on its line or the line above.
-- Keep it compact. Add an abstraction only when it improves the library API or
-  removes real duplication.
-- `src/emu/rom-font.cpp` is generated data. Never hand-edit it; run
-  `tools/make-font.ps1`.
-- Never edit anything under `build/` or `exe/`.
-- On Windows, Debug and Release both link the static CRT (`/MTd`, `/MT`), set
-  once in `CMakeLists.txt` before the dependencies are pulled in so they are
-  built the same way. Changing it breaks the link.
+## Rules
 
-## Build And Validation
+- **Host boundary:** `src/base/`, `src/emu/` and `src/disk/` reach no file, window, clock or thread; use
+  `dos_host` for files and `dos_drive` for disks (`include/libdos/host.h`).
+- **Folder host ABI:** `src/host/folder-host.c` uses `sys`, but `include/libdos/folder-host.h` must not expose it
+  (`tests/host_header_tests.c`).
+- **Machine ABI:** `dos_machine` is opaque outside `src/emu/`; expose new operations through `include/libdos/machine.h`.
+- **Instances:** `dos_machine` and `dos_folder_host` each live in one block, sized by their `_size` function and
+  initialized by `_init` or allocated by `_create`
+  ([instances](../dd/docs/memory.md#instances-one-block)).
+- **Allocator:** demu and dimg use `sys_heap_allocator()`; `alloc-sites` permits direct CRT allocation only in
+  `apps/dui/heap.c` ([the allocator](../dd/docs/memory.md#the-allocator)).
+- **Disk and executable input:** read untrusted bytes (MZ headers, boot sectors, disk image tables) through `dd_reader`
+  ([safety rules](../dd/docs/memory.md#safety-rules)).
+- **Thread ownership:** each machine and folder host stays on one thread without locks; dui runs them on its loop,
+  which agent tools must not block ([design](docs/design.md#threads)).
+- **System calls:** keep them in the tools' fenced files: `terminal_win.c`, `terminal_posix.c`, `cc_ddc.c`,
+  `sparse_win.c`, `sparse_posix.c` ([fenced files](../dd/docs/c.md#the-operating-system-and-fenced-files)).
+- **Guest C:** use [ddc's DOS dialect](../ddc/docs/dos.md) and libdos's [guest headers and libc](docs/dos-programs.md).
+- **Tests:** put cases in `tests/<area>_tests.c`, with allocations tallied
+  ([allocation](../dd/docs/testing.md#allocation)); a DOS program it runs goes in `tests/dos/`, with a
+  `libdos_dos_program` line in `CMakeLists.txt`, and is read with `dos_test_program`.
+- **Agent tools:** add them in `apps/dui/agent.c` and document them in [docs/mcp.md](docs/mcp.md).
+- **Vendored dd:** change the [master and sync](../dd/docs/dd-h.md#changing-it), not `include/dd.h` or `tests/dd_test.h`.
+- **Windows CRT:** set the static CRT in `CMakeLists.txt` before fetching dependencies so they match.
 
-The commands are in [docs/building.md](docs/building.md).
-`dd.ps1` (Windows) and `./dd` (Linux/macOS) are thin local wrappers over
-`CMakePresets.json`; the two dependencies, libdesktop for dui and ddc
-for demu, are pinned in `cmake/dd-dependencies.json`, which `CMakeLists.txt`
-reads through `cmake/dependencies.cmake` (`dd_dependency_arguments`).
+## Boundaries
 
-- A green build proves nothing on its own - run `.\dd.ps1 test -L libdos`
-  (or `./dd test -L libdos` on Linux/macOS). It runs the host-header boundary
-  check, the demu behavioural suite, dimg's round trip, dui's offscreen
-  self-check, its generic agent smoke test (`dui-agent`) and its DOS MCP
-  session suite (`dui-mcp`), in both configurations.
-- A change to `src/host/`, `apps/demu/`, `apps/dimg/` or the CMake files is
-  checked on both systems: they are where Windows and Linux part.
-- Do not launch the GUI to verify a change - `dui.exe -test` is the
-  headless form and `dd.ps1 run` is for the human.
-- There is no separate unit-test binary; a new check of `src/` or of the C ddc
-  compiles for libdos goes in the demu suite.
-- `tools/ddc-fingerprint.ps1` says whether a change - a new ddc pin, a sibling
-  checkout's edits, or `examples/` and `dos/` themselves - changed what ddc
-  makes of libdos's DOS programs; a difference is looked at and recorded again
-  on purpose ([docs/dos-programs.md](docs/dos-programs.md#checking-it)).
-- A sibling `../libdesktop` or `../ddc` checkout, when there is one, replaces
-  the revision pinned in `cmake/dd-dependencies.json`, so a green local build
-  says nothing about the pin; `-DDD_SIBLINGS=OFF` builds the pins.
-  After changing either, push it and update its `"commit"` in
-  `cmake/dd-dependencies.json`.
-- A tag `vX.Y.Z` on `main` releases: `.github/workflows/release.yml` builds and
-  tests both configurations and publishes `libdos-vX.Y.Z-win-x64.zip` (demu,
-  dimg and dui, Release) with its SHA-256. dos4z pins both the version and that
-  hash in `make-dos.ps1`, so moving it to a new release means changing the two
-  together there.
+- **Always:** debug a DOS program with demu's [debugger](docs/tools.md#the-debugger) - `--trace`, `--trace-tail`,
+  `--bmp`, `--state` - before changing the machine; check what a suite pins before changing what it emulates.
+- **Ask first:** a public header in `include/libdos/`, a pin in `cmake/dd-dependencies.json`, `dd.h`,
+  `.clang-format` or `.clang-tidy`, and re-recording `tools/ddc-fingerprint.txt`.
+- **Never:** edit `src/emu/rom-font.c`; run `tools/make-font.ps1`, which generates it.
+- **Never:** reformat `tests/dos/`, which `.clang-format-ignore` keeps as written because ddc's code generator is tested
+  on its shapes; change only the lines a fix needs.
+- **Never:** edit `build/` or `exe/`; change the source and build.
 
-## Debugging A Program That Does Not Work
+## Before finishing
 
-This is most of the work, and demu exists for it. Work through the
-[debugger's steps](docs/tools.md#the-debugger-and-the-test-suite) in order:
-`--trace`, then `--trace-tail`, then `--bmp`, then `--state`.
+1. Build: `.\dd.ps1 build`. Warnings are errors.
+2. Test what the change touches: `ctest --preset debug -R <test>`; then `.\dd.ps1 test`.
+3. Format: `.\dd.ps1 fmt`, and `clang-format -i` on changed files in `examples/` and `dos/`.
+4. Run `.\tools\ddc-fingerprint.ps1` after a change to `examples/`, `dos/` or ddc; run
+   `..\tools\analyze.ps1 -Project libdos` after a change to the C. `src/host/`, `tests/scratch.c` and the CMake files
+   are where Windows and POSIX part: test a change to them on both, or say which you did not.
+5. Report the commands you ran, what failed, and the platforms you did not check.
 
-## What The Tests Pin
+## Documents
 
-`apps/demu/main.cpp` is the contract. Before "fixing" an emulation detail, check
-whether a test already encodes the current behaviour. Its `test_*` functions
-cover the CPU and the processor models, interrupts and the timer, video memory
-and modes, DOS memory, paths, handles and services, both loaders, COMMAND.COM
-/C, the native prompt and programs run from it, the keyboard, sound, C
-compiled by ddc - programs built for the 8086 and run on the strict 8086, and
-for the 386 and run on the 386, one taking files through a host folder and
-exiting from below `main`, `examples/xtree/`, and what ddc refuses for DOS, by
-its codes - the disassembler the debugger depends on, disk images and boot mode,
-and the folder host against a real folder (`test_folder_host`). `dimg_round_trip`
-makes a floppy and a hard disk with dimg and reads them back. dui's offscreen
-self-check is `run_offscreen` in `apps/dui/main.cpp`, `dui-agent` drives its
-agent session with libdesktop's smoke test, and `dui-mcp`
-(`tools/test_mcp_session.py`) exercises its DOS MCP tools end-to-end. Nothing
-checks the planar
-read modes and colour compare, CGA rendering, the MCB chain as a program walks
-it, the output of `--trace`, `--info` and `--state`, demu's terminal,
-`dos/lib/libc.c`, or `examples/shell/shell.c`, which only the fingerprint
-compiles.
-
-The suite cannot see the biggest consumer: demu builds MS-DOS 4.00 in
-[dos4z](https://github.com/ZacWalk/dos4z) with the original 1988 toolchain,
-and a change to `src/emu/dos.cpp`, `src/emu/command.cpp` or `src/emu/cpu.cpp`
-should still produce every one of that build's binaries byte for byte. dos4z's
-`make-dos.ps1 -LibdosPath ..\libdos` builds with this checkout's demu, and its
-disk images with this checkout's dimg; its `test-boot.ps1 -LibdosPath ..\libdos`
-boots the result with `demu --boot` - floppies, hard disks by CHS and by LBA,
-FDISK and FORMAT - and is the gate for `src/emu/bios.cpp` and
-`apps/demu/boot.cpp`.
+| Read | When |
+| --- | --- |
+| [docs/design.md](docs/design.md) | before changing the machine, the folder host, disk images or dui's run |
+| [docs/building.md](docs/building.md) | building, the suites and what each checks, CI and releases |
+| [docs/tools.md](docs/tools.md) | running, booting and debugging a program with demu, dui and dimg |
+| [docs/dos-programs.md](docs/dos-programs.md) | writing C for DOS: `examples/`, `dos/`, `tests/dos/` |
+| [docs/mcp.md](docs/mcp.md) | changing dui's agent tools |
+| [../dd/docs/memory.md](../dd/docs/memory.md) | before allocating, or handing data to another thread |
+| [../dd/docs/apps.md](../dd/docs/apps.md) | before changing dui's views, commands or run |
+| [../dd/docs/build.md](../dd/docs/build.md) | the wrappers, the pins and the siblings that replace them |

@@ -1,34 +1,34 @@
-#pragma once
+/* libdos by Zac Walker
+ *
+ * The terminal demu's program runner gives a DOS program as its console: standard input, byte for byte, and whether
+ * the standard streams are a terminal. terminal_win.c has the Windows console's; terminal_posix.c a POSIX terminal's,
+ * which goes into raw mode once the program first reads it and is put back however demu ends. Fenced: those files
+ * make the system's terminal calls. What the program writes goes out through sys's standard streams. */
 
-// libdos by Zac Walker
-//
-// The terminal demu's program runner gives a DOS program as its console:
-// standard input, output and error, byte for byte. terminal-win32.cpp has the
-// Windows console's; terminal-posix.cpp a POSIX terminal's, which goes into
-// raw mode once the program first reads it and is put back however demu ends.
+#ifndef DEMU_TERMINAL_H
+#define DEMU_TERMINAL_H
 
-#include <cstdint>
+#include "dd.h"
 
-class terminal
-{
-public:
-	terminal();
-	// NOLINTNEXTLINE(performance-trivially-destructible): a POSIX terminal's puts the terminal back
-	~terminal();
-	terminal(const terminal&) = delete;
-	terminal& operator=(const terminal&) = delete;
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
-	// To the error stream for handle 2, to the output otherwise.
-	void write(int handle, const uint8_t* data, int length);
+/* Makes the standard streams the program's console, before it runs. */
+void demu_terminal_open(void);
 
-	// Up to `length` bytes of input, 0 at its end. A terminal gives a line at
-	// a time, as the Windows console does: edited, echoed, and ending CR LF.
-	int read(uint8_t* data, int length);
+/* Puts the terminal back as it was before demu_terminal_open, however the run ended. */
+void demu_terminal_close(void);
 
-	// Whether a read would have something now without waiting: a key pressed
-	// at a terminal, or bytes still to come from a file or a pipe.
-	bool ready();
+/* Reads up to data.len bytes of input into data: their count, 0 at its end. A terminal gives a line at a time, as the
+   Windows console does: edited, echoed, and ending CR LF. */
+size_t demu_terminal_read(dd_slice_u8 data);
 
-	// Whether a standard handle is a terminal rather than a file or a pipe.
-	bool is_device(int handle);
-};
+/* Whether a read would have something now without waiting: a key pressed at a terminal, or bytes still to come from a
+   file or a pipe. */
+bool demu_terminal_ready(void);
+
+/* Whether standard handle 0, 1 or 2 is a character device rather than a file or a pipe. */
+bool demu_terminal_is_device(uint16_t handle);
+
+#endif

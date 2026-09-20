@@ -1,814 +1,921 @@
 /* libdos by Zac Walker
  *
- * A Microsoft OMF library manager: creates .LIB files from .OBJ files and adds,
- * replaces and removes modules, as LIB.EXE does. demu runs it in place of
- * LIB.EXE, which is an OS/2 bound executable that cannot run emulated. Moved
- * here from the demu of dos4z, whose MS-DOS 4.00 build uses it.
- */
-
-#define _CRT_SECURE_NO_WARNINGS
-
-#include <ctype.h>
-#include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+ * See lib-omf.h. A run reads the library it updates and the objects it is given whole, into an arena, then writes the
+ * new library in two pieces: the header page and the modules, each starting on a page of its own, closed by the end
+ * record; then MS LIB's dictionary, blocks of 37 buckets, each public name placed by LIB's hash and probing. Names
+ * are found as LIB finds them, through the caller's map, and what goes wrong is said on stderr and makes the exit
+ * code 1. */
 
 #include "lib-omf.h"
 
-/* The longest path a name is kept in: Windows' MAX_PATH, or the system's. */
-#ifdef _WIN32
-#define LIB_PATH_MAX 260
-#else
-#define LIB_PATH_MAX PATH_MAX
-#endif
+#include "demu.h"
 
-int omf_lib_verbose = 0;
-int (*omf_lib_map)(const char* name, char* host_path, int size) = NULL;
+#include "libdesktop/base/check.h"
+#include "libdesktop/sys/file.h"
 
-/* What went wrong in this run: a file not read or written, or more modules
- * or symbols than the tables hold. Any of them makes LIB's exit code 1. */
-static int failures = 0;
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+enum
+{
+	/* The OMF records LIB reads and writes. */
+	OMF_THEADR = 0x80,
+	OMF_MODEND = 0x8a,
+	OMF_PUBDEF = 0x90,
+	OMF_PUBDEF32 = 0x91,
+	LIB_HEADER = 0xf0,
+	LIB_END = 0xf1,
+	/* MS LIB's page, and its dictionary's blocks and buckets. */
+	LIB_PAGE_SIZE = 512,
+	DICT_BLOCK_SIZE = 512,
+	DICT_BUCKETS = 37,
+	/* The tables a run holds. */
+	LIB_MAX_MODULES = 256,
+	LIB_MAX_SYMBOLS = 4096,
+	/* The dictionary is tried this many times, larger each time, before LIB gives up. */
+	DICT_ATTEMPTS = 5,
+	/* A response file is read a line at a time, as C's fgets read it: up to this many bytes, less one. */
+	LINE_ROOM = 1024
+};
+
+/* A public symbol: its name in its module's bytes, cut at a NUL as LIB's C strings were, and the page its module
+   starts at. */
+typedef struct lib_symbol
+{
+	dd_string name;
+	uint32_t page;
+} lib_symbol;
+
+/* A module: its records, the name LIB was given or the library's THEADR names, and its page in the new library. */
+typedef struct lib_module
+{
+	dd_view_u8 data;
+	dd_string name;
+	uint32_t page;
+} lib_module;
+
+/* A run's state: where it finds files, its memory, its tables and the names it builds, too large for a frame. */
+typedef struct lib_state
+{
+	const demu_lib_files* files;
+	dd_arena arena;
+	bool verbose;
+	uint32_t failures; /* a file not read or written, or more than the tables hold: the exit code is 1 */
+	lib_module modules[LIB_MAX_MODULES];
+	size_t module_count;
+	lib_symbol symbols[LIB_MAX_SYMBOLS];
+	size_t symbol_count;
+	size_t symbols_dropped; /* public symbols past LIB_MAX_SYMBOLS */
+	char host[DEMU_PATH_MAX];
+	char name[DEMU_PATH_MAX];
+	char library[DEMU_PATH_MAX];
+	char response[DEMU_PATH_MAX];
+	char line[LINE_ROOM];
+} lib_state;
+
+static lib_state lib;
+
+/* ---- Text --------------------------------------------------------------------------------------------------- */
+
+/* Says what went wrong on stderr: made is what snprintf answered, making it in lib.line. */
+static void say(int made)
+{
+	demu_print(SYS_STREAM_ERR, dd_view_of(lib.line, sizeof lib.line), made);
+}
+
+/* text up to its first NUL, as C's strings stop there. */
+static dd_string up_to_nul(dd_string text)
+{
+	const uint8_t* nul = text.len != 0 ? (const uint8_t*)memchr(text.p, 0, text.len) : NULL;
+	return nul != NULL ? dd_string_make(text.p, (size_t)(nul - text.p)) : text;
+}
+
+static bool has_byte(dd_string text, uint8_t byte)
+{
+	return text.len != 0 && memchr(text.p, byte, text.len) != NULL;
+}
 
 /* Whether two module names are the same, ignoring case as LIB does. */
-static int sameName(const char* a, const char* b)
+static bool same_name(dd_string a, dd_string b)
 {
-	for (; *a && *b; ++a, ++b)
-		if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) return 0;
-	return *a == *b;
-}
-
-/* Opens a file by the name LIB was given, through the host's mapping when
- * there is one; a name it refuses is not opened. */
-static FILE* libOpen(const char* name, const char* mode)
-{
-	char host[LIB_PATH_MAX];
-	if (omf_lib_map == NULL) return fopen(name, mode);
-	if (!omf_lib_map(name, host, (int)sizeof(host))) return NULL;
-	return fopen(host, mode);
-}
-
-/* ── OMF constants ─────────────────────────────────────────────────── */
-// clang-format off
-#define LIB_HEADER  0xF0
-#define LIB_END     0xF1
-#define THEADR      0x80
-#define MODEND      0x8A
-#define PUBDEF      0x90
-#define PUBDEF32    0x91
-#define PAGE_SIZE   512  /* standard MS LIB page size */
-#define DICT_BUCKET 37
-// clang-format on
-
-/* ── OMF record reading ──────────────────────────────────────────────── */
-
-static int omfRecordType(const unsigned char* p)
-{
-	return p[0];
-}
-static int omfRecordLen(const unsigned char* p)
-{
-	return p[1] | (p[2] << 8);
-}
-static int omfRecordTotal(const unsigned char* p)
-{
-	return 3 + omfRecordLen(p);
-}
-
-/* ── Symbol collection ───────────────────────────────────────────────── */
-
-#define MAX_SYMBOLS 4096
-#define MAX_SYM_LEN 256
-
-struct libSymbol
-{
-	char name[MAX_SYM_LEN];
-	int modulePage; /* page number in library */
-};
-
-struct libModule
-{
-	unsigned char* data;
-	int size;
-	int page; /* page number in library where this module starts */
-	char name[LIB_PATH_MAX];
-};
-
-#define MAX_MODULES 256
-static struct libModule modules[MAX_MODULES];
-static int moduleCount = 0;
-static struct libSymbol symbols[MAX_SYMBOLS];
-static int symbolCount = 0;
-static int symbolsDropped = 0; /* public symbols beyond MAX_SYMBOLS */
-
-/* Extract public symbols from a module's OMF records */
-static void extractPublics(const unsigned char* data, int size, int modulePage)
-{
-	int offset = 0;
-	while (offset + 3 <= size)
+	if (a.len != b.len)
 	{
-		int type = omfRecordType(data + offset);
-		int rlen = omfRecordLen(data + offset);
-		int total = rlen + 3;
-		if (offset + total > size) break;
-
-		if (type == PUBDEF || type == PUBDEF32)
+		return false;
+	}
+	for (size_t i = 0; i < a.len; ++i)
+	{
+		if (demu_upper((char)a.p[i]) != demu_upper((char)b.p[i]))
 		{
-			/* PUBDEF record: group_idx(1-2), seg_idx(1-2), [base_frame(2)], then names */
-			const unsigned char* body = data + offset + 3;
-			int blen = rlen - 1; /* minus checksum byte */
-			int i = 0;
-			if (blen < 2)
-			{
-				offset += total;
-				continue;
-			}
-			/* group index */
-			int grpIdx = body[i++];
-			if (grpIdx >= 0x80) i++; /* 2-byte index */
-			if (i >= blen)
-			{
-				offset += total;
-				continue;
-			}
-			/* segment index */
-			int segIdx = body[i++];
-			if (segIdx >= 0x80) i++;
-			/* if segment index is 0, there's a base frame word */
-			if (segIdx == 0 || (segIdx >= 0x80 && ((segIdx & 0x7F) << 8) == 0)) i += 2;
-			/* now read name entries */
-			while (i < blen)
-			{
-				int nameLen = body[i++];
-				if (nameLen == 0 || i + nameLen > blen) break;
-				if (symbolCount < MAX_SYMBOLS)
-				{
-					int copyLen = nameLen < MAX_SYM_LEN - 1 ? nameLen : MAX_SYM_LEN - 1;
-					memcpy(symbols[symbolCount].name, body + i, copyLen);
-					symbols[symbolCount].name[copyLen] = '\0';
-					symbols[symbolCount].modulePage = modulePage;
-					symbolCount++;
-				}
-				else
-				{
-					symbolsDropped++;
-				}
-				i += nameLen;
-				/* public offset: 2 bytes (or 4 for PUBDEF32) */
-				i += (type == PUBDEF32) ? 4 : 2;
-				/* type index */
-				if (i < blen)
-				{
-					int ti = body[i++];
-					if (ti >= 0x80 && i < blen) i++;
-				}
-			}
+			return false;
 		}
+	}
+	return true;
+}
 
-		if (type == MODEND || type == (MODEND + 1)) break;
-		offset += total;
+/* text without what follows its last dot, the dot included. */
+static dd_string without_extension(dd_string text)
+{
+	for (size_t i = text.len; i > 0; --i)
+	{
+		if (text.p[i - 1] == '.')
+		{
+			return dd_string_make(text.p, i - 1);
+		}
+	}
+	return text;
+}
+
+/* ---- Files -------------------------------------------------------------------------------------------------- */
+
+/* Opens a file by the name LIB was given, through the caller's map when there is one: a name it refuses is not
+   opened. */
+static bool lib_open(dd_string name, bool create, sys_file* file)
+{
+	dd_string path = name;
+	if (lib.files != NULL && lib.files->map != NULL)
+	{
+		size_t length = 0;
+		if (!lib.files->map(lib.files->ctx, name, dd_slice_u8_make((uint8_t*)lib.host, sizeof lib.host), &length))
+		{
+			return false;
+		}
+		path = dd_string_make((const uint8_t*)lib.host, length);
+	}
+	sys_open_mode mode;
+	memset(&mode, 0, sizeof mode);
+	mode.access = (uint32_t)(create ? SYS_ACCESS_WRITE : SYS_ACCESS_READ);
+	mode.disposition = create ? SYS_CREATE_ALWAYS : SYS_OPEN_EXISTING;
+	mode.share = SYS_SHARE_ALL;
+	memset(file, 0, sizeof *file);
+	return sys_file_open(path, mode, file, NULL) == DD_OK;
+}
+
+/* An open file, read into the run's arena and closed: false for an empty file or one there is no memory for. *data
+   holds what could be read, as C's fread counted it, and *whole says it was all of it. */
+static bool read_open_file(sys_file* file, dd_view_u8* data, bool* whole)
+{
+	uint64_t size = 0;
+	const bool sized = sys_file_size(file, &size, NULL) == DD_OK && size != 0 && (uint64_t)(size_t)size == size;
+	uint8_t* bytes = sized ? (uint8_t*)dd_arena_alloc_uninit(&lib.arena, (size_t)size, 1) : NULL;
+	size_t got = 0;
+	const bool read = bytes != NULL &&
+	                  sys_file_read_at(file, 0, dd_slice_u8_make(bytes, (size_t)size), &got, NULL) == DD_OK;
+	sys_file_close(file);
+	got = got <= size ? got : 0;
+	*data = dd_view_u8_make(bytes, bytes != NULL ? got : 0);
+	*whole = read && got == size;
+	return bytes != NULL;
+}
+
+/* The NUL-terminated text of a name with suffix after it, in lib.name. */
+static dd_string named(dd_string name, const char* suffix)
+{
+	const int made = snprintf(lib.name, sizeof lib.name, "%.*s%s", demu_width(name.len), demu_chars(name), suffix);
+	const size_t length = made < 0 ? 0 : ((size_t)made < sizeof lib.name ? (size_t)made : sizeof lib.name - 1);
+	return dd_string_make((const uint8_t*)lib.name, length);
+}
+
+/* An object file's bytes: the name as it is when it has an extension, else with .OBJ; then with .obj after it, then the
+   name exactly. */
+static bool read_object(dd_string path, dd_view_u8* data)
+{
+	sys_file file;
+	bool opened = lib_open(has_byte(path, '.') ? path : named(path, ".OBJ"), false, &file);
+	if (!opened)
+	{
+		opened = lib_open(named(path, ".obj"), false, &file);
+	}
+	if (!opened)
+	{
+		opened = lib_open(path, false, &file);
+	}
+	if (!opened)
+	{
+		say(snprintf(lib.line, sizeof lib.line, "lib: cannot open '%.*s'\n", demu_width(path.len), demu_chars(path)));
+		return false;
+	}
+	bool whole = false;
+	return read_open_file(&file, data, &whole);
+}
+
+/* ---- OMF ---------------------------------------------------------------------------------------------------- */
+
+/* An OMF record as it is read: its type, and its contents without the checksum that ends them. */
+typedef struct omf_record
+{
+	uint8_t type;
+	dd_view_u8 body;
+} omf_record;
+
+/* The record at the reader, which moves past it: false, with the reader failed, for one that runs past the end. Its
+   length counts its contents and the checksum, which LIB does not check; a length of 0 leaves room for neither. */
+static bool read_record(dd_reader* r, omf_record* record)
+{
+	record->type = dd_read_u8(r);
+	const uint16_t length = dd_read_u16le(r);
+	record->body = dd_read_bytes(r, length != 0 ? (size_t)length - 1 : 0);
+	dd_read_skip(r, length != 0 ? 1 : 0);
+	return !r->failed;
+}
+
+/* An index field: one byte below 80h, else two, the first's low seven bits the high byte. */
+static uint32_t read_index(dd_reader* r)
+{
+	const uint32_t first = dd_read_u8(r);
+	return first < 0x80 ? first : (first & 0x7f) << 8 | dd_read_u8(r);
+}
+
+/* The public names of a PUBDEF record, whose module starts on page: the group index and the segment index, a frame
+   when the segment is 0, then each name with its offset - two bytes, or four in a PUBDEF32 - and its type index. A
+   name that runs past the record is not taken, and ends the record. */
+static void add_publics(const omf_record* record, uint32_t page)
+{
+	dd_reader body = dd_reader_make(record->body);
+	(void)read_index(&body); /* the group */
+	if (read_index(&body) == 0)
+	{
+		dd_read_skip(&body, 2); /* the frame of a segment that has no index */
+	}
+	while (!body.failed && dd_reader_left(&body) != 0)
+	{
+		const uint8_t name_length = dd_read_u8(&body);
+		const dd_view_u8 name = dd_read_bytes(&body, name_length);
+		dd_read_skip(&body, record->type == OMF_PUBDEF32 ? 4 : 2);
+		(void)read_index(&body); /* the type */
+		if (body.failed || name_length == 0)
+		{
+			break;
+		}
+		if (lib.symbol_count < LIB_MAX_SYMBOLS)
+		{
+			lib_symbol* symbol = &lib.symbols[lib.symbol_count++];
+			symbol->name = up_to_nul(dd_string_of_bytes(name));
+			symbol->page = page;
+		}
+		else
+		{
+			++lib.symbols_dropped;
+		}
 	}
 }
 
-/* ── MS LIB dictionary hash ─────────────────────────────────────────── */
-
-struct hashResult
+/* The public symbols of a module's PUBDEF records, which start on page. A record that runs past the module ends the
+   reading. */
+static void extract_publics(dd_view_u8 data, uint32_t page)
 {
-	int block;
-	int blockd;
-	int bucket;
-	int bucketd;
-};
+	dd_reader records = dd_reader_make(data);
+	omf_record record;
+	while (dd_reader_left(&records) >= 3 && read_record(&records, &record))
+	{
+		if ((record.type == OMF_PUBDEF || record.type == OMF_PUBDEF32) && record.body.len >= 2)
+		{
+			add_publics(&record, page);
+		}
+		if (record.type == OMF_MODEND || record.type == OMF_MODEND + 1)
+		{
+			break;
+		}
+	}
+}
 
-#define ROTL2(a) (unsigned short)(((a) << 2) | ((a) >> 14))
-#define ROTR2(a) (unsigned short)(((a) << 14) | ((a) >> 2))
-
-static void libHash(const char* name, int numBlocks, struct hashResult* h)
+/* A library that is not there yet is not an error: LIB creates it. One that is has its modules read, each from its
+   THEADR to its MODEND, a page or more apiece. */
+static void read_library(dd_string path)
 {
-	int len = (int)strlen(name);
-	const unsigned char* left = (const unsigned char*)name;
-	const unsigned char* right = left + len;
-	unsigned short count = (unsigned short)len;
-	unsigned short block = count | 0x20;
-	unsigned short blockd = 0;
-	unsigned short bucket = 0;
-	unsigned short bucketd = count | 0x20;
-	unsigned short c;
+	sys_file file;
+	dd_view_u8 data;
+	bool whole = false;
+	if (!lib_open(path, false, &file) || !read_open_file(&file, &data, &whole) || !whole)
+	{
+		return;
+	}
+	/* The header record fills the first page, which gives the page size. */
+	dd_reader r = dd_reader_make(data);
+	omf_record header;
+	if (!read_record(&r, &header) || header.type != LIB_HEADER || r.pos < 4)
+	{
+		return;
+	}
+	const size_t page_size = r.pos;
+	size_t offset = page_size;
+	for (;;)
+	{
+		/* A module is its THEADR and the records after it, to its MODEND or to a record that runs past the end. */
+		dd_reader records = dd_reader_make(data);
+		dd_read_seek(&records, offset);
+		omf_record theadr;
+		if (dd_reader_left(&records) < 3 || !read_record(&records, &theadr) || theadr.type != OMF_THEADR)
+		{
+			break;
+		}
+		const size_t start = offset;
+		size_t end = records.pos;
+		omf_record record = theadr;
+		while (record.type != OMF_MODEND && record.type != OMF_MODEND + 1 && dd_reader_left(&records) >= 3 &&
+		       read_record(&records, &record))
+		{
+			end = records.pos;
+		}
+		const size_t size = end - start;
+		if (size < 4)
+		{
+			break;
+		}
+		if (lib.module_count >= LIB_MAX_MODULES)
+		{
+			say(snprintf(lib.line, sizeof lib.line, "lib: '%.*s' has more than %d modules\n", demu_width(path.len),
+			             demu_chars(path), (int)LIB_MAX_MODULES));
+			++lib.failures;
+			break;
+		}
+		lib_module* module = &lib.modules[lib.module_count++];
+		dd_reader bytes = dd_reader_make(data);
+		dd_read_seek(&bytes, start);
+		module->data = dd_read_bytes(&bytes, size);
+		/* THEADR names the module: a length, then the name. */
+		dd_reader title = dd_reader_make(theadr.body);
+		const uint8_t name_length = dd_read_u8(&title);
+		const dd_view_u8 name = dd_read_bytes(&title, name_length);
+		module->name = !title.failed && name_length != 0 ? up_to_nul(dd_string_of_bytes(name))
+		                                                 : dd_string_make(NULL, 0);
+		module->page = 0;
+		offset = (end + page_size - 1) / page_size * page_size;
+	}
+}
 
+/* ---- The dictionary ----------------------------------------------------------------------------------------- */
+
+static uint16_t rotate_left_2(uint16_t a)
+{
+	return (uint16_t)((uint32_t)a << 2 | (uint32_t)a >> 14);
+}
+
+static uint16_t rotate_right_2(uint16_t a)
+{
+	return (uint16_t)((uint32_t)a << 14 | (uint32_t)a >> 2);
+}
+
+/* Where MS LIB's hash puts a name: its first block and bucket, and the steps it probes on by. */
+typedef struct lib_hash
+{
+	uint32_t block;
+	uint32_t block_step;
+	uint32_t bucket;
+	uint32_t bucket_step;
+} lib_hash;
+
+static lib_hash hash_of(dd_string name, uint32_t blocks)
+{
+	size_t left = 0;
+	size_t right = name.len;
+	uint16_t count = (uint16_t)name.len;
+	uint16_t block = (uint16_t)(count | 0x20);
+	uint16_t block_step = 0;
+	uint16_t bucket = 0;
+	uint16_t bucket_step = (uint16_t)(count | 0x20);
 	for (;;)
 	{
 		--right;
-		c = *right | 0x20;
-		blockd = c ^ ROTL2(blockd);
-		bucket = c ^ ROTR2(bucket);
-		if (--count == 0) break;
-		c = *left | 0x20;
-		++left;
-		block = c ^ ROTL2(block);
-		bucketd = c ^ ROTR2(bucketd);
+		uint16_t c = (uint16_t)(name.p[right] | 0x20);
+		block_step = (uint16_t)(c ^ rotate_left_2(block_step));
+		bucket = (uint16_t)(c ^ rotate_right_2(bucket));
+		if (--count == 0)
+		{
+			break;
+		}
+		c = (uint16_t)(name.p[left++] | 0x20);
+		block = (uint16_t)(c ^ rotate_left_2(block));
+		bucket_step = (uint16_t)(c ^ rotate_right_2(bucket_step));
 	}
-
-	h->bucket = (int)(bucket % DICT_BUCKET);
-	h->bucketd = (int)(bucketd % DICT_BUCKET);
-	if (h->bucketd == 0) h->bucketd = 1;
-	h->block = (int)(block % (unsigned)numBlocks);
-	h->blockd = (int)(blockd % (unsigned)numBlocks);
-	if (h->blockd == 0) h->blockd = 1;
+	lib_hash h;
+	h.bucket = bucket % DICT_BUCKETS;
+	h.bucket_step = bucket_step % DICT_BUCKETS;
+	h.bucket_step = h.bucket_step != 0 ? h.bucket_step : 1;
+	h.block = block % blocks;
+	h.block_step = block_step % blocks;
+	h.block_step = h.block_step != 0 ? h.block_step : 1;
+	return h;
 }
 
-static int writeDictionary(FILE* fp, int numBlocks)
+/* Places a symbol in the dictionary, which has blocks blocks, each with its fill point - the next even byte free, from
+   38, past the buckets - in fill: false when no block it probes has room. */
+static bool place_symbol(dd_slice_u8 dictionary, dd_slice_u32 fill, const lib_symbol* symbol)
 {
-	/* Allocate dictionary blocks */
-	int dictSize = numBlocks * 512;
-	unsigned char* dict = (unsigned char*)calloc(1, dictSize);
-	if (!dict) return -1;
-
-	/* Track free-space pointer per block (byte offset of next free spot).
-	   Data area starts at byte 38 (first even byte after 37-byte bucket table). */
-	int* blockFill = (int*)calloc(numBlocks, sizeof(int));
-	if (!blockFill)
+	/* A name with nothing in it has no hash, and is left out. */
+	if (symbol->name.len == 0)
 	{
-		free(dict);
-		return -1;
+		return true;
 	}
-	for (int i = 0; i < numBlocks; i++) blockFill[i] = (DICT_BUCKET + 1) & ~1; /* = 38 */
-
-	for (int s = 0; s < symbolCount; s++)
+	const uint32_t blocks = (uint32_t)fill.len;
+	const lib_hash h = hash_of(symbol->name, blocks);
+	const size_t entry_size = 1 + symbol->name.len + 2;
+	uint32_t block_index = h.block;
+	uint32_t bucket = h.bucket;
+	for (uint32_t probe = 0; probe < blocks; ++probe)
 	{
-		const char* name = symbols[s].name;
-		int nameLen = (int)strlen(name);
-		struct hashResult h;
-		libHash(name, numBlocks, &h);
-		int blk = h.block, bucket = h.bucket;
-
-		/* Probe using delta stepping (MS LIB collision resolution) */
-		int placed = 0;
-		for (int bi = 0; bi < numBlocks; bi++)
+		uint8_t* block = dictionary.p + (size_t)block_index * DICT_BLOCK_SIZE;
+		for (uint32_t step = 0; step < DICT_BUCKETS; ++step)
 		{
-			unsigned char* block = dict + blk * 512;
-			for (int bj = 0; bj < DICT_BUCKET; bj++)
+			if (block[bucket] == 0)
 			{
-				if (block[bucket] == 0)
+				/* An empty bucket: the name goes here, or this block has no room for it. */
+				const uint32_t at = fill.p[block_index];
+				if (at + entry_size > DICT_BLOCK_SIZE)
 				{
-					/* entry = nameLen(1) + name(nameLen) + modulePage(2) */
-					int entrySize = 1 + nameLen + 2;
-					int fillPtr = blockFill[blk];
-					if (fillPtr + entrySize <= 512)
-					{
-						block[bucket] = (unsigned char)(fillPtr / 2);
-						block[fillPtr] = (unsigned char)nameLen;
-						memcpy(block + fillPtr + 1, name, nameLen);
-						int page = symbols[s].modulePage;
-						block[fillPtr + 1 + nameLen] = (unsigned char)(page & 0xFF);
-						block[fillPtr + 1 + nameLen + 1] = (unsigned char)((page >> 8) & 0xFF);
-						/* Advance fill to next even offset */
-						blockFill[blk] = (fillPtr + entrySize + 1) & ~1;
-						placed = 1;
-					}
-					break; /* bucket was empty, so stop probing in this block */
+					break;
 				}
-				bucket += h.bucketd;
-				if (bucket >= DICT_BUCKET) bucket -= DICT_BUCKET;
+				block[bucket] = (uint8_t)(at / 2);
+				block[at] = (uint8_t)symbol->name.len;
+				memcpy(block + at + 1, symbol->name.p, symbol->name.len);
+				block[at + 1 + symbol->name.len] = (uint8_t)symbol->page;
+				block[at + 2 + symbol->name.len] = (uint8_t)(symbol->page >> 8);
+				fill.p[block_index] = (uint32_t)(at + entry_size + 1) & ~(uint32_t)1;
+				return true;
 			}
-			if (placed) break;
-			blk += h.blockd;
-			if (blk >= numBlocks) blk -= numBlocks;
-			bucket = h.bucket; /* reset bucket for new block */
+			bucket += h.bucket_step;
+			bucket = bucket >= DICT_BUCKETS ? bucket - DICT_BUCKETS : bucket;
 		}
-		if (!placed)
-		{
-			free(blockFill);
-			free(dict);
-			return -1; /* dictionary full, need more blocks */
-		}
+		block_index += h.block_step;
+		block_index = block_index >= blocks ? block_index - blocks : block_index;
+		bucket = h.bucket;
 	}
-
-	fwrite(dict, 1, dictSize, fp);
-	free(blockFill);
-	free(dict);
-	return 0;
+	return false;
 }
 
-/* ── Read an OBJ file ────────────────────────────────────────────────── */
-
-static int readObjFile(const char* path, unsigned char** outData, int* outSize)
+/* The dictionary of blocks blocks, in the arena: empty when a symbol finds no room, and more blocks are needed. */
+static dd_slice_u8 build_dictionary(uint32_t blocks)
 {
-	char fullPath[LIB_PATH_MAX];
-	snprintf(fullPath, sizeof(fullPath), "%s", path);
-	fullPath[sizeof(fullPath) - 1] = '\0';
-
-	/* Add .OBJ extension if not present */
-	if (!strrchr(path, '.'))
+	const size_t size = (size_t)blocks * DICT_BLOCK_SIZE;
+	uint8_t* bytes = (uint8_t*)dd_arena_alloc(&lib.arena, size, 8);
+	uint32_t* fill = (uint32_t*)dd_arena_array(&lib.arena, blocks, sizeof(uint32_t), _Alignof(uint32_t));
+	if (bytes == NULL || fill == NULL)
 	{
-		snprintf(fullPath, sizeof(fullPath), "%s.OBJ", path);
-		fullPath[sizeof(fullPath) - 1] = '\0';
+		return dd_slice_u8_make(NULL, 0);
 	}
-
-	FILE* f = libOpen(fullPath, "rb");
-	if (!f)
+	const dd_slice_u32 fills = {fill, blocks};
+	for (size_t i = 0; i < fills.len; ++i)
 	{
-		/* Try lowercase */
-		snprintf(fullPath, sizeof(fullPath), "%s.obj", path);
-		fullPath[sizeof(fullPath) - 1] = '\0';
-		f = libOpen(fullPath, "rb");
+		fills.p[i] = (DICT_BUCKETS + 1) & ~1;
 	}
-	if (!f)
+	const dd_slice_u8 dictionary = dd_slice_u8_make(bytes, size);
+	for (size_t s = 0; s < lib.symbol_count; ++s)
 	{
-		/* Try original path exactly */
-		f = libOpen(path, "rb");
-	}
-	if (!f)
-	{
-		fprintf(stderr, "lib: cannot open '%s'\n", path);
-		return -1;
-	}
-
-	fseek(f, 0, SEEK_END);
-	long sz = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	if (sz <= 0)
-	{
-		fclose(f);
-		return -1;
-	}
-
-	*outData = (unsigned char*)malloc((size_t)sz);
-	if (!*outData)
-	{
-		fclose(f);
-		return -1;
-	}
-	*outSize = (int)fread(*outData, 1, (size_t)sz, f);
-	fclose(f);
-	return 0;
-}
-
-/* ── Read existing library ───────────────────────────────────────────── */
-
-/* A library that is not there yet is not an error: LIB creates it. */
-static int readExistingLib(const char* path)
-{
-	FILE* f = libOpen(path, "rb");
-	if (!f) return -1;
-
-	fseek(f, 0, SEEK_END);
-	long fileSize = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	if (fileSize < 3)
-	{
-		fclose(f);
-		return -1;
-	}
-
-	unsigned char* data = (unsigned char*)malloc((size_t)fileSize);
-	if (!data)
-	{
-		fclose(f);
-		return -1;
-	}
-	const size_t got = fread(data, 1, (size_t)fileSize, f);
-	fclose(f);
-
-	if (got != (size_t)fileSize || data[0] != LIB_HEADER)
-	{
-		free(data);
-		return -1;
-	}
-
-	int pageSize = omfRecordLen(data) + 3;
-	if (pageSize < 4)
-	{
-		free(data);
-		return -1;
-	}
-
-	/* Walk modules */
-	int offset = pageSize; /* first module starts after header */
-	while (offset + 3 <= (int)fileSize)
-	{
-		if (data[offset] == LIB_END) break;
-		if (data[offset] != THEADR) break;
-
-		/* Find module end */
-		int modStart = offset;
-		int p = offset;
-		while (p + 3 <= (int)fileSize)
+		if (!place_symbol(dictionary, fills, &lib.symbols[s]))
 		{
-			int type = data[p];
-			int total = omfRecordTotal(data + p);
-			if (total <= 0 || p + total > (int)fileSize) break;
-			p += total;
-			if (type == MODEND || type == (MODEND + 1)) break;
-		}
-		int modSize = p - modStart;
-		if (modSize < 4) break;
-
-		if (moduleCount < MAX_MODULES)
-		{
-			modules[moduleCount].data = (unsigned char*)malloc((size_t)modSize);
-			if (!modules[moduleCount].data)
-			{
-				failures++;
-				break;
-			}
-			memcpy(modules[moduleCount].data, data + modStart, (size_t)modSize);
-			modules[moduleCount].size = modSize;
-			/* Extract module name from THEADR */
-			int nameLen = data[modStart + 3];
-			if (nameLen > 0 && nameLen < LIB_PATH_MAX - 1 && 4 + nameLen <= modSize)
-			{
-				memcpy(modules[moduleCount].name, data + modStart + 4, (size_t)nameLen);
-				modules[moduleCount].name[nameLen] = '\0';
-			}
-			moduleCount++;
-		}
-		else
-		{
-			fprintf(stderr, "lib: '%s' has more than %d modules\n", path, MAX_MODULES);
-			failures++;
-			break;
-		}
-
-		/* Advance to next page boundary */
-		offset = ((p + pageSize - 1) / pageSize) * pageSize;
-	}
-
-	free(data);
-	return 0;
-}
-
-/* ── Write library ───────────────────────────────────────────────────── */
-
-static int writeLibrary(const char* path)
-{
-	FILE* fp = libOpen(path, "wb");
-	if (!fp)
-	{
-		fprintf(stderr, "lib: cannot create '%s'\n", path);
-		failures++;
-		return -1;
-	}
-
-	/* Calculate page assignments */
-	int pageSize = PAGE_SIZE;
-	int currentPage = 1; /* page 0 = header */
-	symbolCount = 0;
-	symbolsDropped = 0;
-
-	for (int m = 0; m < moduleCount; m++)
-	{
-		modules[m].page = currentPage;
-		extractPublics(modules[m].data, modules[m].size, currentPage);
-		int pagesNeeded = (modules[m].size + pageSize - 1) / pageSize;
-		currentPage += pagesNeeded;
-	}
-	if (symbolsDropped)
-	{
-		fprintf(stderr, "lib: more than %d public symbols\n", MAX_SYMBOLS);
-		failures++;
-	}
-
-	/* Calculate dictionary requirements */
-	int numBlocks = 1;
-	if (symbolCount > 0)
-	{
-		/* Estimate: each block holds ~10-15 symbols, be generous */
-		numBlocks = (symbolCount / 8) + 1;
-		/* Must be prime for better hashing */
-		static const int primes[] = {1,  2,  3,  5,  7,  11, 13, 17, 19, 23, 29, 31, 37, 41,
-		                             43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 0};
-		for (int i = 0; primes[i]; i++)
-		{
-			if (primes[i] >= numBlocks)
-			{
-				numBlocks = primes[i];
-				break;
-			}
+			return dd_slice_u8_make(NULL, 0);
 		}
 	}
-
-	long dictOffset = (long)currentPage * pageSize;
-	int dictSizeBlocks = numBlocks;
-
-	/* Write library header (0xF0) */
-	unsigned char header[PAGE_SIZE];
-	memset(header, 0, pageSize);
-	header[0] = LIB_HEADER;
-	int recLen = pageSize - 3;
-	header[1] = (unsigned char)(recLen & 0xFF);
-	header[2] = (unsigned char)((recLen >> 8) & 0xFF);
-	/* Dictionary offset at byte 3 (4 bytes LE) */
-	header[3] = (unsigned char)(dictOffset & 0xFF);
-	header[4] = (unsigned char)((dictOffset >> 8) & 0xFF);
-	header[5] = (unsigned char)((dictOffset >> 16) & 0xFF);
-	header[6] = (unsigned char)((dictOffset >> 24) & 0xFF);
-	/* Dictionary size in blocks at byte 7 (2 bytes LE) */
-	header[7] = (unsigned char)(dictSizeBlocks & 0xFF);
-	header[8] = (unsigned char)((dictSizeBlocks >> 8) & 0xFF);
-	/* Flags at byte 9: 0 = case-sensitive */
-	header[9] = 0;
-	fwrite(header, 1, pageSize, fp);
-
-	/* Write modules */
-	for (int m = 0; m < moduleCount; m++)
-	{
-		long targetOffset = (long)modules[m].page * pageSize;
-		long currentPos = ftell(fp);
-		/* Pad to page boundary if needed */
-		while (currentPos < targetOffset)
-		{
-			fputc(0, fp);
-			currentPos++;
-		}
-		fwrite(modules[m].data, 1, modules[m].size, fp);
-	}
-
-	/* Write LIB_END record, then dictionary.  The dict offset in the header
-	   must point to the first byte of dictionary data (AFTER the end record). */
-	{
-		long currentPos = ftell(fp);
-		/* LIB_END record fills the gap between the last module and the next
-		   page boundary, so the dictionary starts on a page boundary. */
-		int padLen = (int)(dictOffset - currentPos - 3);
-		if (padLen < 0) padLen = 0;
-		unsigned char endRec[3];
-		endRec[0] = LIB_END;
-		endRec[1] = (unsigned char)(padLen & 0xFF);
-		endRec[2] = (unsigned char)((padLen >> 8) & 0xFF);
-		fwrite(endRec, 1, 3, fp);
-		for (int i = 0; i < padLen; i++) fputc(0, fp);
-
-		/* Dictionary immediately follows the end record.  Update the header
-		   to record the actual position. */
-		dictOffset = ftell(fp);
-		fseek(fp, 3, SEEK_SET);
-		unsigned char doff[4];
-		doff[0] = (unsigned char)(dictOffset & 0xFF);
-		doff[1] = (unsigned char)((dictOffset >> 8) & 0xFF);
-		doff[2] = (unsigned char)((dictOffset >> 16) & 0xFF);
-		doff[3] = (unsigned char)((dictOffset >> 24) & 0xFF);
-		fwrite(doff, 1, 4, fp);
-		fseek(fp, dictOffset, SEEK_SET);
-	}
-
-	/* Try writing dictionary, retry with more blocks if needed */
-	int written = 0;
-	for (int attempt = 0; attempt < 5 && !written; attempt++)
-	{
-		long pos = ftell(fp);
-		if (writeDictionary(fp, numBlocks) == 0)
-		{
-			written = 1;
-			break;
-		}
-		/* Retry with more blocks */
-		numBlocks = numBlocks * 2 + 1;
-		/* Update header with new dict size */
-		dictSizeBlocks = numBlocks;
-		fseek(fp, 7, SEEK_SET);
-		unsigned char dsb[2];
-		dsb[0] = (unsigned char)(dictSizeBlocks & 0xFF);
-		dsb[1] = (unsigned char)((dictSizeBlocks >> 8) & 0xFF);
-		fwrite(dsb, 1, 2, fp);
-		fseek(fp, pos, SEEK_SET);
-	}
-
-	if (fclose(fp) != 0 || !written)
-	{
-		fprintf(stderr, "lib: could not write '%s'\n", path);
-		failures++;
-		return -1;
-	}
-
-	if (omf_lib_verbose)
-		fprintf(stderr, "  lib: wrote '%s' (%d modules, %d symbols)\n", path, moduleCount, symbolCount);
-	return 0;
+	return dictionary;
 }
 
-/* ── Find module by name ─────────────────────────────────────────────── */
+/* ---- Writing ------------------------------------------------------------------------------------------------ */
 
-static int findModule(const char* name)
+/* Little-endian fields at a place in what is written: the low byte of value, then the next. */
+static void put_u8(dd_slice_u8 bytes, size_t at, uint32_t value)
 {
-	for (int i = 0; i < moduleCount; i++)
-	{
-		/* Compare module name (may have extension) */
-		char baseName[LIB_PATH_MAX];
-		const char* p = modules[i].name;
-		const char* slash = strrchr(p, '\\');
-		if (slash) p = slash + 1;
-		const char* fsl = strrchr(p, '/');
-		if (fsl) p = fsl + 1;
-		snprintf(baseName, sizeof(baseName), "%s", p);
-		baseName[sizeof(baseName) - 1] = '\0';
-		char* dot = strrchr(baseName, '.');
-		if (dot) *dot = '\0';
-
-		char searchName[LIB_PATH_MAX];
-		snprintf(searchName, sizeof(searchName), "%s", name);
-		searchName[sizeof(searchName) - 1] = '\0';
-		char* sdot = strrchr(searchName, '.');
-		if (sdot) *sdot = '\0';
-
-		if (sameName(baseName, searchName)) return i;
-	}
-	return -1;
+	LD_CHECK(bytes.p != NULL && at < bytes.len);
+	bytes.p[at] = (uint8_t)value;
 }
 
-/* ── Remove module ───────────────────────────────────────────────────── */
-
-static void removeModule(int idx)
+static void put_u16(dd_slice_u8 bytes, size_t at, uint32_t value)
 {
-	if (idx < 0 || idx >= moduleCount) return;
-	free(modules[idx].data);
-	for (int i = idx; i < moduleCount - 1; i++) modules[i] = modules[i + 1];
-	moduleCount--;
+	put_u8(bytes, at, value);
+	put_u8(bytes, at + 1, value >> 8);
 }
 
-/* ── Add module ──────────────────────────────────────────────────────── */
-
-static void addModule(const char* name)
+static void put_u32(dd_slice_u8 bytes, size_t at, uint32_t value)
 {
-	if (moduleCount >= MAX_MODULES)
-	{
-		fprintf(stderr, "lib: more than %d modules\n", MAX_MODULES);
-		failures++;
-		return;
-	}
-	unsigned char* data;
-	int size;
-	if (readObjFile(name, &data, &size) != 0)
-	{
-		failures++;
-		return;
-	}
-	modules[moduleCount].data = data;
-	modules[moduleCount].size = size;
-	snprintf(modules[moduleCount].name, LIB_PATH_MAX, "%s", name);
-	modules[moduleCount].name[LIB_PATH_MAX - 1] = '\0';
-	moduleCount++;
+	put_u16(bytes, at, value);
+	put_u16(bytes, at + 2, value >> 16);
 }
 
-/* ── Reset state ─────────────────────────────────────────────────────── */
-
-static void resetLibState(void)
+/* The blocks the dictionary starts with: one for every eight symbols and one more, rounded up to a prime where the
+   table has one. */
+static uint32_t first_blocks(void)
 {
-	for (int i = 0; i < moduleCount; i++) free(modules[i].data);
-	moduleCount = 0;
-	symbolCount = 0;
-}
-
-/* ── Parse and execute LIB command ───────────────────────────────────── */
-
-static void appendDefaultLibExt(char* libName, size_t cap)
-{
-	if (!strchr(libName, '.'))
+	static const uint32_t primes[] = {1,  2,  3,  5,  7,  11, 13, 17, 19, 23, 29, 31, 37,
+	                                  41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97};
+	if (lib.symbol_count == 0)
 	{
-		size_t ll = strlen(libName);
-		if (ll + 4 < cap) snprintf(libName + ll, cap - ll, ".lib");
-	}
-}
-
-static int readModuleToken(const char** pp, char* modName, int cap, int stopComma, int stopAmp)
-{
-	const char* p = *pp;
-	int mi = 0;
-	while (*p && *p != '+' && *p != '-' && *p != ' ' && *p != '\t' && *p != ';' && (!stopComma || *p != ',') &&
-	       (!stopAmp || *p != '&') && mi < cap - 1)
-	{
-		modName[mi++] = *p++;
-	}
-	modName[mi] = '\0';
-	while (mi > 0 && (unsigned char)modName[mi - 1] <= ' ') modName[--mi] = '\0';
-	*pp = p;
-	return mi;
-}
-
-static void applyOmfOperations(const char* p, int stopComma, int stopAmp)
-{
-	while (*p && *p != ';')
-	{
-		while (*p == ' ' || *p == '\t') p++;
-		if (!*p || *p == ';') break;
-
-		if (*p == '+')
-		{
-			p++;
-			while (*p == ' ' || *p == '\t') p++;
-			char modName[LIB_PATH_MAX];
-			if (readModuleToken(&p, modName, LIB_PATH_MAX, stopComma, stopAmp) > 0) addModule(modName);
-		}
-		else if (*p == '-')
-		{
-			p++;
-			while (*p == ' ' || *p == '\t') p++;
-			int replace = 0;
-			if (*p == '+')
-			{
-				replace = 1;
-				p++;
-				while (*p == ' ' || *p == '\t') p++;
-			}
-			char modName[LIB_PATH_MAX];
-			readModuleToken(&p, modName, LIB_PATH_MAX, stopComma, stopAmp);
-			int idx = findModule(modName);
-			if (idx >= 0) removeModule(idx);
-			if (replace) addModule(modName);
-		}
-		else if (stopComma && *p == ',')
-		{
-			p++;
-			while (*p && *p != ';' && *p != ',') p++;
-		}
-		else
-		{
-			p++;
-		}
-	}
-}
-
-static int runResponseFile(const char* rspPath)
-{
-	FILE* rsp = libOpen(rspPath, "r");
-	if (!rsp)
-	{
-		fprintf(stderr, "lib: cannot open response file '%s'\n", rspPath);
 		return 1;
 	}
-
-	char libName[LIB_PATH_MAX] = "";
-	char line[1024];
-	int lineNum = 0;
-
-	while (fgets(line, sizeof(line), rsp))
+	const uint32_t blocks = (uint32_t)(lib.symbol_count / 8 + 1);
+	for (size_t i = 0; i < sizeof primes / sizeof primes[0]; ++i)
 	{
-		int len = (int)strlen(line);
-		while (len > 0 && ((unsigned char)line[len - 1] <= ' ')) line[--len] = '\0';
-
-		lineNum++;
-		if (lineNum == 1)
+		if (primes[i] >= blocks)
 		{
-			snprintf(libName, sizeof(libName), "%s", line);
-			libName[sizeof(libName) - 1] = '\0';
-			appendDefaultLibExt(libName, sizeof(libName));
+			return primes[i];
+		}
+	}
+	return blocks;
+}
+
+/* Writes the library: its pages assigned and its symbols gathered, the header, the modules a page apiece or more, the
+   end record that pads to where the dictionary starts, and the dictionary, made larger until every symbol has room. */
+static void write_library(dd_string path)
+{
+	sys_file file;
+	if (!lib_open(path, true, &file))
+	{
+		say(snprintf(lib.line, sizeof lib.line, "lib: cannot create '%.*s'\n", demu_width(path.len), demu_chars(path)));
+		++lib.failures;
+		return;
+	}
+	uint32_t page = 1; /* page 0 is the header */
+	lib.symbol_count = 0;
+	lib.symbols_dropped = 0;
+	for (size_t m = 0; m < lib.module_count; ++m)
+	{
+		lib.modules[m].page = page;
+		extract_publics(lib.modules[m].data, page);
+		page += (uint32_t)((lib.modules[m].data.len + LIB_PAGE_SIZE - 1) / LIB_PAGE_SIZE);
+	}
+	if (lib.symbols_dropped != 0)
+	{
+		say(snprintf(lib.line, sizeof lib.line, "lib: more than %d public symbols\n", (int)LIB_MAX_SYMBOLS));
+		++lib.failures;
+	}
+	uint32_t blocks = first_blocks();
+
+	/* The modules end where the last one does; the end record fills the gap from there to the next page, so the
+	   dictionary starts on one - or just past it, when the gap is too small for the record. */
+	const size_t pages_end = (size_t)page * LIB_PAGE_SIZE;
+	size_t modules_end = LIB_PAGE_SIZE;
+	for (size_t m = 0; m < lib.module_count; ++m)
+	{
+		modules_end = (size_t)lib.modules[m].page * LIB_PAGE_SIZE + lib.modules[m].data.len;
+	}
+	const size_t padding = pages_end >= modules_end + 3 ? pages_end - modules_end - 3 : 0;
+	const size_t dictionary_at = modules_end + 3 + padding;
+	const dd_slice_u8 prefix = dd_slice_u8_make((uint8_t*)dd_arena_alloc(&lib.arena, dictionary_at, 8), dictionary_at);
+	bool written = prefix.p != NULL;
+	if (written)
+	{
+		put_u8(prefix, 0, LIB_HEADER);
+		put_u16(prefix, 1, LIB_PAGE_SIZE - 3);
+		put_u32(prefix, 3, (uint32_t)dictionary_at);
+		put_u16(prefix, 7, blocks);
+		put_u8(prefix, 9, 0); /* case-sensitive */
+		for (size_t m = 0; m < lib.module_count; ++m)
+		{
+			const lib_module* module = &lib.modules[m];
+			const size_t at = (size_t)module->page * LIB_PAGE_SIZE;
+			LD_CHECK(at <= prefix.len && module->data.len <= prefix.len - at);
+			if (module->data.len != 0)
+			{
+				memcpy(prefix.p + at, module->data.p, module->data.len);
+			}
+		}
+		put_u8(prefix, modules_end, LIB_END);
+		put_u16(prefix, modules_end + 1, (uint32_t)padding);
+	}
+	dd_slice_u8 dictionary = dd_slice_u8_make(NULL, 0);
+	for (uint32_t attempt = 0; written && attempt < DICT_ATTEMPTS && dictionary.len == 0; ++attempt)
+	{
+		const dd_arena_mark mark = dd_arena_save(&lib.arena);
+		dictionary = build_dictionary(blocks);
+		if (dictionary.len == 0)
+		{
+			dd_arena_restore(&lib.arena, mark);
+			blocks = blocks * 2 + 1;
+			put_u16(prefix, 7, blocks);
+		}
+	}
+	if (written)
+	{
+		size_t done = 0;
+		written = sys_file_write_at(&file, 0, dd_slice_u8_view(prefix), &done, NULL) == DD_OK && done == dictionary_at;
+	}
+	if (written && dictionary.len != 0)
+	{
+		size_t done = 0;
+		written = sys_file_write_at(&file, dictionary_at, dd_slice_u8_view(dictionary), &done, NULL) == DD_OK &&
+		          done == dictionary.len;
+	}
+	sys_file_close(&file);
+	if (!written || dictionary.len == 0)
+	{
+		say(snprintf(lib.line, sizeof lib.line, "lib: could not write '%.*s'\n", demu_width(path.len),
+		             demu_chars(path)));
+		++lib.failures;
+		return;
+	}
+	if (lib.verbose)
+	{
+		say(snprintf(lib.line, sizeof lib.line, "  lib: wrote '%.*s' (%zu modules, %zu symbols)\n",
+		             demu_width(path.len), demu_chars(path), lib.module_count, lib.symbol_count));
+	}
+}
+
+/* ---- The commands ------------------------------------------------------------------------------------------- */
+
+/* The module whose name - its last part, without its extension - is name's, without its extension, whatever the case:
+   its index, or the count of modules when there is none. */
+static size_t find_module(dd_string name)
+{
+	const dd_string search = without_extension(name);
+	for (size_t i = 0; i < lib.module_count; ++i)
+	{
+		dd_string base = lib.modules[i].name;
+		for (size_t j = base.len; j > 0; --j)
+		{
+			if (base.p[j - 1] == '\\' || base.p[j - 1] == '/')
+			{
+				base = dd_string_make(base.p + j, base.len - j);
+				break;
+			}
+		}
+		if (same_name(without_extension(base), search))
+		{
+			return i;
+		}
+	}
+	return lib.module_count;
+}
+
+static void remove_module(size_t index)
+{
+	if (index >= lib.module_count)
+	{
+		return;
+	}
+	/* Its bytes stay in the arena until the run ends. */
+	for (size_t i = index; i + 1 < lib.module_count; ++i)
+	{
+		lib.modules[i] = lib.modules[i + 1];
+	}
+	--lib.module_count;
+}
+
+static void add_module(dd_string name)
+{
+	if (lib.module_count >= LIB_MAX_MODULES)
+	{
+		say(snprintf(lib.line, sizeof lib.line, "lib: more than %d modules\n", (int)LIB_MAX_MODULES));
+		++lib.failures;
+		return;
+	}
+	dd_view_u8 data;
+	if (!read_object(name, &data))
+	{
+		++lib.failures;
+		return;
+	}
+	lib_module* module = &lib.modules[lib.module_count++];
+	module->data = data;
+	module->name = name;
+	module->page = 0;
+}
+
+/* The text from at to the end of text. */
+static dd_string rest_of(dd_string text, size_t at)
+{
+	return at < text.len ? dd_string_make(text.p + at, text.len - at) : dd_string_make(NULL, 0);
+}
+
+static size_t skip_blanks(dd_string text, size_t at)
+{
+	while (at < text.len && (text.p[at] == ' ' || text.p[at] == '\t'))
+	{
+		++at;
+	}
+	return at;
+}
+
+/* A module's name from at: up to the next operator, blank or ';' - or ',' and '&' when they end one - without the
+   control characters it ends in. *at moves past it. */
+static dd_string module_token(dd_string text, size_t* at, bool stop_comma, bool stop_amp)
+{
+	const size_t start = *at;
+	size_t end = start;
+	while (end < text.len)
+	{
+		const uint8_t c = text.p[end];
+		if (c == '+' || c == '-' || c == ' ' || c == '\t' || c == ';' || (stop_comma && c == ',') ||
+		    (stop_amp && c == '&'))
+		{
+			break;
+		}
+		++end;
+	}
+	*at = end;
+	size_t length = end - start;
+	while (length > 0 && text.p[start + length - 1] <= ' ')
+	{
+		--length;
+	}
+	return dd_string_make(text.p + start, length);
+}
+
+/* Carries out "+A.OBJ -B -+C" up to a ';': adds, removes and replaces modules. On a command line a ',' ends the
+   operations and starts the list file, which is passed over; in a response file a '&' ends a line's. */
+static void apply_operations(dd_string text, bool stop_comma, bool stop_amp)
+{
+	size_t at = 0;
+	while (at < text.len && text.p[at] != ';')
+	{
+		at = skip_blanks(text, at);
+		if (at >= text.len || text.p[at] == ';')
+		{
+			break;
+		}
+		const uint8_t c = text.p[at];
+		if (c == '+')
+		{
+			at = skip_blanks(text, at + 1);
+			const dd_string name = module_token(text, &at, stop_comma, stop_amp);
+			if (name.len > 0)
+			{
+				add_module(name);
+			}
+		}
+		else if (c == '-')
+		{
+			at = skip_blanks(text, at + 1);
+			const bool replace = at < text.len && text.p[at] == '+';
+			if (replace)
+			{
+				at = skip_blanks(text, at + 1);
+			}
+			const dd_string name = module_token(text, &at, stop_comma, stop_amp);
+			remove_module(find_module(name));
+			if (replace)
+			{
+				add_module(name);
+			}
+		}
+		else if (stop_comma && c == ',')
+		{
+			++at;
+			while (at < text.len && text.p[at] != ';' && text.p[at] != ',')
+			{
+				++at;
+			}
+		}
+		else
+		{
+			++at;
+		}
+	}
+}
+
+/* A library's name as the command gave it, with .lib after it when it has no extension, in lib.library. */
+static dd_string library_name(dd_string name)
+{
+	const bool extension = has_byte(name, '.');
+	const int made = snprintf(lib.library, sizeof lib.library, "%.*s%s", demu_width(name.len), demu_chars(name),
+	                          extension ? "" : ".lib");
+	const size_t length = made < 0 ? 0 : ((size_t)made < sizeof lib.library ? (size_t)made : sizeof lib.library - 1);
+	return dd_string_make((const uint8_t*)lib.library, length);
+}
+
+/* The next line of a response file from *at, as C's fgets read one: up to LINE_ROOM - 1 bytes, or to the end of a
+   line, its line feed included; empty at the end. */
+static dd_string next_line(dd_string text, size_t* at)
+{
+	const size_t start = *at;
+	size_t end = start;
+	while (end < text.len && end - start < LINE_ROOM - 1)
+	{
+		if (text.p[end++] == '\n')
+		{
+			break;
+		}
+	}
+	*at = end;
+	return dd_string_make(text.p + start, end - start);
+}
+
+/* A response file: the library on its first line, a line passed over, then operations, a line's ending at '&' and
+   everything at ';'. A new library is written from the modules listed, rather than the one there being updated. */
+static void run_response_file(dd_string path)
+{
+	sys_file file;
+	dd_view_u8 data;
+	if (!lib_open(path, false, &file))
+	{
+		say(snprintf(lib.line, sizeof lib.line, "lib: cannot open response file '%.*s'\n", demu_width(path.len),
+		             demu_chars(path)));
+		++lib.failures;
+		return;
+	}
+	bool whole = false;
+	if (!read_open_file(&file, &data, &whole))
+	{
+		data = dd_view_u8_make(NULL, 0);
+	}
+	/* Read as text is read on DOS and Windows: a line ends in a line feed, a carriage return before it is dropped, and
+	   Ctrl+Z ends the file. A carriage return is held until what follows it is known. */
+	const size_t room = data.len != 0 ? data.len : 1;
+	dd_writer text = dd_writer_make(dd_slice_u8_make((uint8_t*)dd_arena_alloc_uninit(&lib.arena, room, 1), room));
+	dd_reader file_text = dd_reader_make(data);
+	bool held = false;
+	while (dd_reader_left(&file_text) != 0)
+	{
+		const uint8_t c = dd_read_u8(&file_text);
+		if (c == 0x1a)
+		{
+			break;
+		}
+		if (held && c != '\n')
+		{
+			dd_write_u8(&text, '\r');
+		}
+		held = c == '\r';
+		if (!held)
+		{
+			dd_write_u8(&text, c);
+		}
+	}
+	if (held)
+	{
+		dd_write_u8(&text, '\r');
+	}
+	const dd_string contents = dd_string_of_bytes(dd_writer_written(&text));
+	dd_string library = dd_string_make(NULL, 0);
+	uint32_t number = 0;
+	size_t at = 0;
+	while (at < contents.len)
+	{
+		dd_string line = up_to_nul(next_line(contents, &at));
+		while (line.len > 0 && line.p[line.len - 1] <= ' ')
+		{
+			--line.len;
+		}
+		++number;
+		if (number == 1)
+		{
+			library = library_name(line);
 			continue;
 		}
-		if (lineNum == 2) continue;
-
-		char* lp = line;
-		while (*lp == ' ' || *lp == '\t') lp++;
-		char* semi = strchr(lp, ';');
-		if (semi) *semi = '\0';
-
-		len = (int)strlen(lp);
-		if (len > 0 && lp[len - 1] == '&') lp[--len] = '\0';
-
-		applyOmfOperations(lp, 0, 1);
+		if (number == 2)
+		{
+			continue;
+		}
+		line = rest_of(line, skip_blanks(line, 0));
+		const uint8_t* semicolon = line.len != 0 ? (const uint8_t*)memchr(line.p, ';', line.len) : NULL;
+		if (semicolon != NULL)
+		{
+			line.len = (size_t)(semicolon - line.p);
+		}
+		if (line.len > 0 && line.p[line.len - 1] == '&')
+		{
+			--line.len;
+		}
+		apply_operations(line, false, true);
 	}
-	fclose(rsp);
-
-	if (libName[0])
+	if (library.len != 0)
 	{
-		writeLibrary(libName);
+		write_library(library);
 	}
 	else
 	{
-		fprintf(stderr, "lib: '%s' names no library\n", rspPath);
-		failures++;
+		say(snprintf(lib.line, sizeof lib.line, "lib: '%.*s' names no library\n", demu_width(path.len),
+		             demu_chars(path)));
+		++lib.failures;
 	}
-	resetLibState();
-	return failures ? 1 : 0;
 }
 
-int omf_lib(const char* args)
+uint8_t demu_lib_run(dd_string args, const demu_lib_files* files, bool verbose, const dd_allocator* alloc)
 {
-	resetLibState();
-	failures = 0;
+	lib.files = files;
+	lib.verbose = verbose;
+	lib.failures = 0;
+	lib.module_count = 0;
+	lib.symbol_count = 0;
+	lib.symbols_dropped = 0;
+	dd_arena_init_growable(&lib.arena, alloc, 0);
 
-	const char* p = args;
-	while (*p == ' ' || *p == '\t') p++;
-
-	if (*p == '@')
+	const dd_string tail = up_to_nul(args);
+	size_t at = skip_blanks(tail, 0);
+	if (at < tail.len && tail.p[at] == '@')
 	{
-		p++;
-		char rspPath[LIB_PATH_MAX];
-		int ri = 0;
-		while (*p && *p != ' ' && *p != '\t' && *p != ';' && ri < LIB_PATH_MAX - 1) rspPath[ri++] = *p++;
-		rspPath[ri] = '\0';
-		return runResponseFile(rspPath);
+		/* Its path, up to a blank or a ';', is kept: the names it lists are read into lib.name. */
+		const size_t start = ++at;
+		while (at < tail.len && tail.p[at] != ' ' && tail.p[at] != '\t' && tail.p[at] != ';')
+		{
+			++at;
+		}
+		const int made = snprintf(lib.response, sizeof lib.response, "%.*s", demu_width(at - start),
+		                          (const char*)tail.p + start);
+		const size_t length = made < 0 ? 0 : ((size_t)made < sizeof lib.response ? (size_t)made : 0);
+		run_response_file(dd_string_make((const uint8_t*)lib.response, length));
 	}
-
-	/* Command-line mode: lib libname[+obj1+obj2...] [operations],listfile; */
-	char libName[LIB_PATH_MAX] = "";
-	int li = 0;
-	while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ';' && *p != '+' && *p != '-' && li < LIB_PATH_MAX - 1)
-		libName[li++] = *p++;
-	libName[li] = '\0';
-
-	appendDefaultLibExt(libName, sizeof(libName));
-	readExistingLib(libName);
-	applyOmfOperations(p, 1, 0);
-
-	writeLibrary(libName);
-	resetLibState();
-	return failures ? 1 : 0;
+	else
+	{
+		/* lib library[+obj1+obj2...] [operations],listfile; */
+		const size_t start = at;
+		while (at < tail.len && tail.p[at] != ' ' && tail.p[at] != '\t' && tail.p[at] != ',' && tail.p[at] != ';' &&
+		       tail.p[at] != '+' && tail.p[at] != '-')
+		{
+			++at;
+		}
+		const dd_string library = library_name(dd_string_make(tail.p + start, at - start));
+		read_library(library);
+		apply_operations(rest_of(tail, at), true, false);
+		write_library(library);
+	}
+	dd_arena_free(&lib.arena);
+	return lib.failures != 0 ? 1 : 0;
 }
