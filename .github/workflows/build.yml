@@ -2,11 +2,16 @@ name: Build
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -18,13 +23,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and test Debug and Release
+      - name: Build and test Release
         shell: pwsh
-        run: .\dd.ps1 test
-
-      - name: AddressSanitizer
-        shell: pwsh
-        run: .\dd.ps1 asan -L headless
+        run: .\dd.ps1 test-release
 
   linux:
     runs-on: ubuntu-24.04
@@ -44,11 +45,8 @@ jobs:
             libgbm-dev libdecor-0-dev libdbus-1-dev libudev-dev \
             libpulse-dev libasound2-dev libpipewire-0.3-dev libcurl4-openssl-dev libjpeg-turbo8-dev
 
-      - name: Build and test Debug and Release
-        run: ./dd test
-
-      - name: AddressSanitizer and UBSan
-        run: ./dd asan -L headless
+      - name: Build and test Release
+        run: ./dd test-release
 
   linux-arm64:
     runs-on: ubuntu-24.04-arm
@@ -68,5 +66,5 @@ jobs:
             libgbm-dev libdecor-0-dev libdbus-1-dev libudev-dev \
             libpulse-dev libasound2-dev libpipewire-0.3-dev libcurl4-openssl-dev libjpeg-turbo8-dev
 
-      - name: Build and test Debug and Release
-        run: ./dd test --timeout 120
+      - name: Build and test Release
+        run: ./dd test-release --timeout 120

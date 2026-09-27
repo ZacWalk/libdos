@@ -133,18 +133,19 @@ not need:
 
 ## CI and releases
 
-[`build.yml`](../.github/workflows/build.yml) runs on every push and pull request, and on demand:
+[`build.yml`](../.github/workflows/build.yml) makes one Release build per platform, on a push to `main`, on a
+pull request, and on demand:
 
 | Runner | Steps |
 | --- | --- |
-| `windows-2025-vs2026` | `.\dd.ps1 test`, then `.\dd.ps1 asan -L headless` |
-| `ubuntu-24.04` | libdesktop's development packages, `./dd test`, then `./dd asan -L headless` |
-| `ubuntu-24.04-arm` | the same packages, then `./dd test --timeout 120` |
+| `windows-2025-vs2026` | `.\dd.ps1 test-release` |
+| `ubuntu-24.04` | libdesktop's development packages, then `./dd test-release` |
+| `ubuntu-24.04-arm` | the same packages, then `./dd test-release --timeout 120` |
 
-No job runs on macOS. A CI checkout has no siblings beside it, so it builds the pins
-([what a build makes](#what-a-build-makes)).
+Debug and the sanitizers are run by hand ([AGENTS.md](../AGENTS.md#before-finishing)). No job runs on macOS. A CI
+checkout has no siblings beside it, so it builds the pins ([what a build makes](#what-a-build-makes)).
 
-A `v*` tag runs [`release.yml`](../.github/workflows/release.yml) on Windows: `.\dd.ps1 test`, then a zip,
+A `v*` tag runs [`release.yml`](../.github/workflows/release.yml) on Windows: `.\dd.ps1 test-release`, then a zip,
 `libdos-<tag>-win-x64.zip`, of `demu.exe`, `dimg.exe`, `dui.exe`, `LICENSE`, `NOTICE.md`, `README.md` and the Markdown
 and screenshot in `docs/`, with its SHA-256 in a file beside it, published as a GitHub release with generated notes.
 [dos4z](https://github.com/ZacWalk/dos4z)'s build downloads that zip and checks its hash.

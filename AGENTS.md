@@ -75,7 +75,8 @@ demu, dimg and dui go to `exe\`, with `-d` for Debug ([building](docs/building.m
 
 1. Build: `.\dd.ps1 build`. Warnings are errors.
 2. Test what the change touches: `ctest --preset debug -R <test>`; then `.\dd.ps1 test`.
-3. Format: `.\dd.ps1 fmt`, and `clang-format -i` on changed files in `examples/` and `dos/`.
+3. Sanitizers, which CI does not run: `.\dd.ps1 asan -L headless`, and `./dd asan -L headless` on Linux or in WSL.
+   Format: `.\dd.ps1 fmt`, and `clang-format -i` on changed files in `examples/` and `dos/`.
 4. Run `.\tools\ddc-fingerprint.ps1` after a change to `examples/`, `dos/` or ddc; run
    `..\tools\analyze.ps1 -Project libdos` after a change to the C. `src/host/`, `tests/scratch.c` and the CMake files
    are where Windows and POSIX part: test a change to them on both, or say which you did not.

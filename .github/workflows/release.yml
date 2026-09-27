@@ -19,9 +19,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and test Debug and Release
+      - name: Build and test Release
         shell: pwsh
-        run: .\dd.ps1 test
+        run: .\dd.ps1 test-release
 
       - name: Package
         shell: pwsh
