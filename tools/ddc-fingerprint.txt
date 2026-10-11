@@ -1,5 +1,5 @@
 bench              2048 bytes  EA475402CD8C612A
-bench-386          1925 bytes  83A74A26FC23A13E
+bench-386          1925 bytes  6D4A7E705EB291D7
 bench-O0           2470 bytes  9545E6B06866C143
 roundtrip           605 bytes  20961C47399A2B4E
 shell              4336 bytes  35008C70DFF0F345

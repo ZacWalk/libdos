@@ -43,5 +43,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # A signed release made by dd/release/release.ps1 brings its own tag and files.
+          gh release view $env:GITHUB_REF_NAME --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "$env:GITHUB_REF_NAME is released already."
+            exit 0
+          }
           $name = "libdos-$env:GITHUB_REF_NAME-win-x64"
           gh release create $env:GITHUB_REF_NAME "$name.zip" "$name.zip.sha256" --title "libdos $env:GITHUB_REF_NAME" --generate-notes
