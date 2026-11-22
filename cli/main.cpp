@@ -946,11 +946,14 @@ namespace
 			char* second = (char*)cc_arena_alloc(&arena, 1);
 			char* large = (char*)cc_arena_alloc(&arena, 40000);
 			check(first != nullptr && second != nullptr && large != nullptr, "the arena hands out memory");
-			check((reinterpret_cast<uintptr_t>(second) & 7) == 0, "every allocation is aligned");
-			check(second >= first + 3, "allocations do not overlap");
-			check(first[0] == 0 && large[39999] == 0, "an allocation arrives zeroed");
-			memset(large, 0x5a, 40000); // a block of its own, so this must not tread on anything
-			check(first[0] == 0, "an oversized allocation gets its own block");
+			if (first && second && large)
+			{
+				check((reinterpret_cast<uintptr_t>(second) & 7) == 0, "every allocation is aligned");
+				check(second >= first + 3, "allocations do not overlap");
+				check(first[0] == 0 && large[39999] == 0, "an allocation arrives zeroed");
+				memset(large, 0x5a, 40000); // a block of its own, so this must not tread on anything
+				check(first[0] == 0, "an oversized allocation gets its own block");
+			}
 
 			const char* text = cc_arena_copy(&arena, "abcdef", 3);
 			check(text != nullptr && strcmp(text, "abc") == 0, "a copy is terminated at the length given");
