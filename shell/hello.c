@@ -1,5 +1,5 @@
-/* A first program for libdos cc: proves the compiler, the DOS services and the
- * emulator all agree with each other. */
+/* A first program for DOS, compiled by ddc: proves the compiler, the DOS
+ * services and the emulator all agree with each other. */
 
 #include "dos.h"
 
@@ -19,7 +19,7 @@ int main(void)
 	int i;
 	char buffer[16];
 
-	putln("Hello from C, compiled by libdos cc.");
+	putln("Hello from C, compiled by ddc.");
 
 	puts("2 + 3 = ");
 	putu(add(2, 3));

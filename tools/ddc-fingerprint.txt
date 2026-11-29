@@ -1,0 +1,7 @@
+bench              2055 bytes  82C7EDD48CD179C6
+bench-386          1956 bytes  0A59764B08D3B204
+bench-O0           2466 bytes  615D1792225C985D
+roundtrip           621 bytes  2D5D1FFF79FCB5AD
+shell              4379 bytes  B4C6EF26B3664EEC
+hello              1030 bytes  D56B37268547F2A4
+bench-run        exit code 216, 3427774 instructions, 27567620 cycles

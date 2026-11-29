@@ -1,5 +1,5 @@
-/* A round trip through the file system, so the native service path is doing
-   what the emulator's DOS layer does. */
+/* A round trip through the file system: a file made, written, read back and
+   deleted through INT 21h, the emulator's DOS layer and the host's folder. */
 
 int __int21(int ax, int bx, int cx, int dx);
 extern int __cf;

@@ -23,4 +23,4 @@ def draw(canvas: Canvas) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(generate(draw, ROOT / "app/res/dui.ico"))
+    raise SystemExit(generate(draw, ROOT / "app/res/dui.ico", {ROOT / "app/res/app-icon.bmp": 128}))

@@ -11,6 +11,10 @@
             debug = 'debug'
             release = 'release'
         }
+        'x64-linux' = @{
+            debug = 'linux-debug'
+            release = 'linux-release'
+        }
     }
     targets = @(
         @{
@@ -29,19 +33,28 @@
             'test-label' = 'libdos'
             'debug-path' = 'exe/demu-d{exe}'
             'release-path' = 'exe/demu{exe}'
-            platforms = @('x64-windows')
+            platforms = @('x64-windows', 'x64-linux')
+        },
+        @{
+            id = 'dimg'
+            kind = 'cli'
+            'cmake-target' = 'dimg'
+            'test-label' = 'libdos'
+            'debug-path' = 'exe/dimg-d{exe}'
+            'release-path' = 'exe/dimg{exe}'
+            platforms = @('x64-windows', 'x64-linux')
         }
     )
     commands = @{
         bench = @{
-            description = "Compile a C source with libdos's own compiler and run it. Defaults to cc/bench/bench.c run natively; --exe emits an executable first."
+            description = "Compile a C source for DOS with ddc and run it in demu, reporting its size and the work it does. Defaults to dos/bench/bench.c."
             script = 'cmake/project-command.ps1'
-            effects = 'write'
+            effects = 'read'
             'supports-dry-run' = $true
             'timeout-secs' = 1800
             parameters = @{
-                source = @{ type = 'string'; default = 'cc/bench/bench.c'; description = 'C source inside the project.' }
-                exe = @{ type = 'boolean'; description = 'Emit an executable into exe/ instead of running natively.' }
+                source = @{ type = 'string'; default = 'dos/bench/bench.c'; description = 'C source inside the project.' }
+                cpu = @{ type = 'string'; default = '8086'; choices = @('8086', '386'); description = 'The processor to compile for.' }
                 config = @{ type = 'string'; default = 'release'; choices = @('debug', 'release') }
             }
         }

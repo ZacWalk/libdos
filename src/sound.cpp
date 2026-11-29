@@ -26,13 +26,6 @@ namespace
 	// start of each OPL register block.
 	const int operator_slot[opl_operators] = {0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21};
 
-	int slot_to_operator(int slot)
-	{
-		for (int i = 0; i < opl_operators; ++i)
-			if (operator_slot[i] == slot) return i;
-		return -1;
-	}
-
 	int modulator_of(int channel)
 	{
 		return (channel / 3) * 6 + (channel % 3);

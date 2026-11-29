@@ -1,11 +1,11 @@
 /* libdos by Zac Walker
  *
- * The DOS interface for programs built with libdos cc, plus the handful of
- * library routines those programs need. There is no C library to link
- * against, so what is here is what there is.
+ * The DOS interface for the programs in shell/, plus the handful of library
+ * routines those programs need. They link no C library, so what is here is
+ * what there is.
  *
- * The compiler's runtime provides __int21, __int21si and __seg; everything
- * else is ordinary C compiled into the program.
+ * ddc's DOS runtime provides __int21, __int21si, __int10 and __seg;
+ * everything else is ordinary C compiled into the program.
  */
 
 #ifndef DOS_H
@@ -76,8 +76,7 @@ void putu(unsigned value)
 }
 
 /* Prints a 32-bit value held as two 16-bit halves, which is how DOS reports a
- * file size. Long division a bit at a time keeps everything in 16 bits, since
- * this compiler has no 32-bit type. */
+ * file size. Long division a bit at a time keeps everything in 16 bits. */
 void putu32(unsigned low, unsigned high)
 {
 	char digits[12];

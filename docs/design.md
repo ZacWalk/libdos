@@ -1,15 +1,55 @@
 # libdos design
 
-How the emulator is put together and why. What each directory holds, and how
-to build and use it, is in the [README](../README.md); the C compiler has its
-own document, [cc.md](cc.md).
+How the emulator is put together and why, what it emulates, and what each
+directory holds. Building it is in [building.md](building.md), using its tools
+in [tools.md](tools.md), and building DOS programs with ddc in
+[dos-programs.md](dos-programs.md).
+
+## What it emulates
+
+| Part | Coverage |
+|------|----------|
+| CPU | 8086 and 80186: every documented opcode and addressing mode, the segment wrap, BCD arithmetic, and string instructions that resume correctly after an interrupt; and the 80386's two-byte opcodes in their 16-bit forms. The 8086 models stop at anything an IBM PC's 8088 does not have |
+| Memory | The full 1 MiB real-mode space with the MCB chain, PSP and environment block a program expects to walk |
+| VGA / EGA / CGA | 256 KiB of display memory with the graphics controller's four write modes, both read modes, latches, set/reset and bit mask; text modes, CGA 04h-06h, EGA 0Dh-10h, VGA 11h-13h; the 256-entry DAC and the EGA-compatible palette |
+| Timer | 8253 channels 0 and 2. A game that reprograms channel 0 for a music tick gets IRQ 0 at that rate, not at 18.2 Hz |
+| Interrupts | Two 8259s with real priority and masking, driving INT 8 and INT 9 through the vector table so a program can hook or chain them |
+| Keyboard | 8042 controller with scancodes, the BIOS translation layer and the BIOS keyboard buffer, both reachable |
+| Sound | AdLib / OPL2: nine channels, two operators each, four waveforms, envelopes, feedback and both connection modes. PC speaker driven from timer channel 2 |
+| Mouse | INT 33h driver with position, buttons, ranges, motion counters and an on-screen pointer |
+| DOS | INT 21h: console, handle-based file I/O with DOS's per-process handle tables and redirection, directory search, memory allocation, the DTA, interrupt vectors, dates and times, `EXEC` for child processes and overlays, COMMAND.COM /C carried out natively, and the MZ/COM loader with relocation |
+| Disks | In boot mode only: INT 13h over disk images - two floppies, and two hard disks with CHS and the LBA calls - and INT 19h booting from them, on an IBM PC 5150's ROM |
+
+### What it does not
+
+- **32-bit code.** There are no 32-bit operands or addresses and no protected
+  mode, so a DOS extender (DOS/4GW, CWSDPMI) will not run. Speed is not the
+  limit: `demu --bench` measures tens of millions of guest instructions a
+  second on a current PC.
+- **A coprocessor.** The x87 escape opcodes consume their operands and do
+  nothing, which suits a program that checks for one first.
+- **Sound Blaster**, MIDI and the MPU-401: digital sound effects and speech are
+  silent. The OPL's envelopes approximate the published rate tables, with no
+  vibrato, tremolo or percussion mode, and the PC speaker plays no PWM samples.
+- **VESA**, split screen and pixel panning. INT 10h AH=07h clears its window
+  rather than scrolling it, and the retrace status on port 3DAh follows the
+  cycle count, not a raster position.
+- **Parts of DOS.** Of the FCB calls only AH=29h is there, to parse a file
+  name, and it takes any drive letter A-Z. EXEC AL=01h is refused. There is no
+  network redirector, SHARE or locking, and no Ctrl+C or Ctrl+Break: INT 23h
+  and INT 1Bh are never raised and a ^C arrives as character 3. AH=59h always
+  reports success, and AH=57h cannot set a file's date and time but says it
+  has. The root of the drive lists `.` and `..`, and a far jump to FFFF:0000
+  spins.
+- **E0 scancodes and a joystick.** An extended key arrives with the numeric
+  keypad's scancode, so a program reading raw scancodes cannot tell the two
+  pads apart, and NumLock starts off. Port 201h reports no joystick.
 
 ## Shape
 
-`src/` is the emulator, behind a hard boundary from the hosts, the tools and
-the compiler. `machine` is the embeddable façade; `machine_state` is the whole
-machine as plain data. `machine` owns exactly one `machine_state` and is
-non-copyable.
+`src/` is the emulator, behind a hard boundary from the hosts and the tools:
+`machine`, the embeddable and non-copyable façade, owns exactly one
+`machine_state`, the whole machine as plain data.
 
 The library never opens a file. `host_services` (in `src/host.h`) is the only
 way out: a host implements it and decides what `C:\` means. That is what makes
@@ -17,6 +57,21 @@ the emulator embeddable and what stops a program reaching outside its folder.
 Boot mode adds one more door of the same kind: the disks are `block_device`s
 (`src/block-device.h`) that a host attaches, and where their sectors live is
 again the host's business.
+
+### What each directory holds
+
+| Path | Contents |
+|------|----------|
+| `src/` | The emulator, platform independent. Builds `libdos`. |
+| `host/` | The host interface over a folder: one directory presented as the emulated drive, as DOS names and finds what is in it. Standard C++ but for `host-win32.cpp` and `host-posix.cpp`. Shared by demu and dui. |
+| `app/` | dui, a `ui::shell` over libdesktop's `core`, `platform`, `render` and `ui` libraries: window, drawn menu, keys, the screen's surface element and sound, its frames stepped by the shell's loop, and the agent mode libdesktop's shell serves from it. |
+| `cli/` | demu: the test suite, the debugger, `--cc`, which compiles C for DOS with ddc, the program runner (`runner.cpp`, with LIB's stand-in in `lib-omf.c` and the system's terminal in `terminal-win32.cpp` or `terminal-posix.cpp`), and boot mode's headless runner (`boot.cpp`). |
+| `disk/` | Bootable DOS disk images - FAT12 floppies and partitioned FAT12/FAT16 hard disks - and the reader that finds the files on one again, platform independent. Builds `libdos_disk`. |
+| `dimg/` | dimg, the command line for `disk/`: the files, the sparse image file and the options. |
+| `dos/` | What DOS programs build against: the headers in `dos/include` and the C library `dos/lib/libc.c`; and in `dos/bench` the benchmark and a file's round trip. C for the emulated machine, compiled by ddc. |
+| `shell/` | `dos.h` and a DOS command interpreter written in C, compiled by ddc. |
+| `tools/` | `make-font.ps1`, which regenerates the character generator in `src/rom-font.cpp`, and `ddc-fingerprint.ps1`, which pins what ddc makes of libdos's DOS programs. |
+| `docs/` | This document, [building.md](building.md), [tools.md](tools.md) and [dos-programs.md](dos-programs.md). |
 
 ## Mapping, not emulating
 
@@ -72,8 +127,8 @@ Trapping at the *vector* rather than at the `INT` instruction is the point:
 - A program can read the vector with AH=35h, keep it, install its own handler,
   and chain to ours. That works because "ours" is a real address holding real
   instructions.
-- A program can take a vector over completely and never reach us, which is
-  exactly what should happen.
+- A program can take a vector over completely and never reach us, as it
+  should.
 - The INT 8 stub is longer, because the BIOS timer handler is: it updates the
   tick count, chains to INT 1Ch with a real `CD 1C`, and only then
   acknowledges the interrupt.
@@ -132,9 +187,9 @@ State that must survive between `cpu_step` calls - the opcode, the REP mode,
 the segment override, the instruction's first byte - lives in `cpu_state`.
 Everything else is a per-instruction `x86` struct built on the stack.
 
-Cycle counts are approximate: a base cost per opcode class plus the effective
-address and branch penalties. They are good enough to pace the timer and the
-retrace status, and they are not claimed to be more than that.
+Cycle counts are approximate - a base cost per opcode class plus the effective
+address and branch penalties - good enough to pace the timer and the retrace
+status, and claimed to be no more.
 
 ### Processor models
 
@@ -190,11 +245,10 @@ rather than a half-drawn one. The retrace period is the VGA's ~70 Hz while a
 host asks for 60 frames a second, so a budget can span two of them; `exec`
 samples at the *last* retrace inside the budget, because taking the first
 leaves the picture ageing by a varying fraction of a frame and that reads as
-judder. dui in turn composes the scaled picture into one surface, which a
-libdesktop surface element keeps in a texture and draws point-sampled on black:
-each frame updates the texture in place and presents only the picture's region
-again, and every repaint - a paused or uncovered window's too - shows a whole
-frame.
+judder. dui composes the scaled picture into one surface, which a libdesktop
+surface element keeps in a texture, updated in place each frame and drawn
+point-sampled on black, so every repaint - a paused or uncovered window's
+too - shows a whole frame.
 
 Colour goes attribute → attribute palette register → DAC. The DAC default
 depends on the mode, and this matters: a VGA in a 16-colour or text mode loads
@@ -327,6 +381,54 @@ through `console_ready`, without waiting: demu says yes for a key pressed at
 the terminal, or for bytes still to come when its own standard input is a
 file or a pipe.
 
+## The folder host
+
+`host/folder-host.cpp` is the `host_services` demu and dui use: one folder of
+the host's is the drive, and nothing outside it can be reached - a path that
+would climb above the root is refused rather than clamped. It is standard C++;
+what the C++ library has no word for is behind `host/host-os.h`, in
+`host-win32.cpp` or `host-posix.cpp`: files opened as DOS without SHARE opens
+them, the attributes beyond the directory bit and local time. What DOS sees of
+the folder is what Windows shows a DOS program of one, and `test_folder_host`
+in the demu suite pins it on both systems:
+
+- **Names.** An entry whose name DOS can use - eight characters, a dot and
+  three - is known by it in upper case, whatever case the host spells it in;
+  a longer one by an alias made as Windows makes them: the first six
+  characters DOS can use, `~` and a number, and three of the extension, so
+  `longfilename.text` is `LONGFI~1.TEX`. The aliases are numbered in the
+  order the folder is listed, so they are the same each time it is read, but
+  they are the host's own: a short name a Windows volume keeps is not used.
+  Of two host names that differ only in case, the first in that order keeps
+  the DOS name and the other gets an alias. A path finds each name by its DOS
+  name, its alias or its long name, whatever the case - on Linux
+  `C:\GAME\WL.EXE` is `game/wl.exe` - and a name that is not there is made as
+  it was spelt. A name loses the dots and spaces it ends in, as Windows reads
+  one: `FILE.` is `FILE`.
+- **Searches** match as FindFirstFile matches: `*.*` is everything, `?` is one
+  character or none before a dot or at the end, `*.` the names with no
+  extension, and a pattern matches the long name as well as the DOS one. A
+  directory is listed in the order Windows lists one, by name ignoring case,
+  after `.` and `..` - which the root of the drive lists too, as any folder
+  but the root of a file system does. Hidden and system files are listed
+  whatever the search asks for.
+- **Attributes.** Windows keeps all four of read-only, hidden, system and
+  archive. On Linux a file's read-only is its write permission, and the rest
+  are kept in the `user.DOSATTRIB` extended attribute, in the form Wine and
+  Samba keep them, where the file system takes one; where it does not,
+  setting them fails as access denied. A directory's read-only is kept there
+  too, since a directory without write permission would take no new files,
+  and a read-only one on Windows does. A file nobody has set attributes on is
+  marked for archiving, as Windows marks a new one, and a file written
+  through the host is marked again. A copy has the date and attributes of
+  what it copied. A read-only file is neither deleted, made again nor copied
+  over, and asked for with write access it is opened to read - whoever runs
+  the host, root included - and a read-only directory is not removed.
+- **Files** can be open any number of times, and one another handle has open
+  can be deleted or renamed. Nothing is renamed over a file that is there.
+- **Dates** are the local time of the last write; one outside 1980 to 2107 is
+  none.
+
 ## Running another program
 
 INT 21h AH=4Bh is where the mapping approach earns its keep and where it is
@@ -348,7 +450,8 @@ Two details make it work:
 A process ends through `terminate`, which closes its handles, puts back the
 INT 22h, 23h and 24h vectors its PSP saved when it started, frees every memory
 block it owned - that is what the owner field in each MCB is for - and pops the
-parent back. Only when there is no parent left does the machine actually stop.
+parent back. Only when there is no parent left does the machine stop, its
+memory free again for the prompt or the next program.
 
 A child gets its own copy of the environment - the block the parent passed, or
 the parent's own - with a count of 1 and its full path after it, which is where

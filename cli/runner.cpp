@@ -12,20 +12,23 @@
 
 #include "cli.h"
 #include "lib-omf.h"
+#include "terminal.h"
 
-#include "../host/host-win32.h"
-#include <windows.h>
+#include "../host/folder-host.h"
 #include "../src/machine.h"
 
-#include <conio.h>
-#include <direct.h>
-#include <fcntl.h>
-#include <io.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace
@@ -41,50 +44,32 @@ namespace
 
 	// The folder host, with the host's terminal as the DOS console and the
 	// tools that cannot run emulated standing in for themselves.
-	class runner_host final : public win32_host
+	class runner_host final : public folder_host
 	{
 	public:
+		// The console is the terminal's from just before the program starts.
+		void attach(terminal* console) { console_ = console; }
+
 		bool console_write(int handle, const uint8_t* data, int length) override
 		{
 			// Unbuffered, as the original demu wrote, so a log that merges the
 			// two streams keeps them in order.
 			fflush(stdout);
-			_write(handle == 2 ? 2 : 1, data, unsigned(length));
+			console_->write(handle, data, length);
 			return true;
 		}
 
 		int console_read(uint8_t* data, int length) override
 		{
 			if (length <= 0) return 0;
-			const int got = _read(0, data, unsigned(length));
-			return got > 0 ? got : 0;
+			return console_->read(data, length);
 		}
 
 		// A key pressed at the terminal, or bytes still to come from the file
 		// or pipe standard input was redirected from.
-		bool console_ready() override
-		{
-			const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
-			switch (GetFileType(input))
-			{
-			case FILE_TYPE_CHAR: return _isatty(0) != 0 && _kbhit() != 0;
-			case FILE_TYPE_PIPE:
-			{
-				DWORD available = 0;
-				return PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr) && available > 0;
-			}
-			case FILE_TYPE_DISK:
-			{
-				LARGE_INTEGER at = {};
-				LARGE_INTEGER size = {};
-				return SetFilePointerEx(input, LARGE_INTEGER{}, &at, FILE_CURRENT) && GetFileSizeEx(input, &size) &&
-				       at.QuadPart < size.QuadPart;
-			}
-			default: return false;
-			}
-		}
+		bool console_ready() override { return console_->ready(); }
 
-		bool console_is_device(int handle) override { return _isatty(handle) != 0; }
+		bool console_is_device(int handle) override { return console_->is_device(handle); }
 
 		// A fixed date, so that a build comes out the same whenever it is run,
 		// and the real time of day, which CL folds into the names of its
@@ -92,7 +77,7 @@ namespace
 		void clock(int& year, int& month, int& day, int& weekday, int& hour, int& minute, int& second,
 		           int& hundredths) override
 		{
-			win32_host::clock(year, month, day, weekday, hour, minute, second, hundredths);
+			folder_host::clock(year, month, day, weekday, hour, minute, second, hundredths);
 			year = 1988;
 			month = 6;
 			day = 15;
@@ -121,6 +106,9 @@ namespace
 		{
 			if (verbose()) fprintf(stderr, "[demu] %s\n", text);
 		}
+
+	private:
+		terminal* console_ = nullptr;
 	};
 
 	// A name as DOS takes it - on drive C:, from the root with a leading
@@ -139,31 +127,58 @@ namespace
 		if (rest[0] == '\\' || rest[0] == '/') dos = std::string("C:") + rest;
 		else if (!lib_directory.empty() && lib_directory.back() == '\\') dos = lib_directory + rest;
 		else dos = lib_directory + "\\" + rest;
-		return lib_host != nullptr && lib_host->to_windows_path(dos.c_str(), host_path, size) ? 1 : 0;
+		return lib_host != nullptr && lib_host->to_host_path(dos.c_str(), host_path, size) ? 1 : 0;
 	}
 
+	// How the host separates the names in a path.
+#ifdef _WIN32
+	constexpr char host_separator = '\\';
+#else
+	constexpr char host_separator = '/';
+#endif
+
 	// A path in the form a comparison can rely on: full, and with any 8.3
-	// short names (C:\USERS\ZACWAL~1) expanded.
+	// short names (C:\PROGRA~1) expanded - or on Linux, with its links
+	// followed.
 	std::string long_path(const char* path)
 	{
+#ifdef _WIN32
 		char full[MAX_PATH] = {};
 		if (GetFullPathNameA(path, MAX_PATH, full, nullptr) == 0) return path;
 		char expanded[MAX_PATH] = {};
 		const DWORD length = GetLongPathNameA(full, expanded, MAX_PATH);
 		return length > 0 && length < MAX_PATH ? expanded : full;
+#else
+		std::error_code error;
+		std::filesystem::path full = std::filesystem::absolute(path, error);
+		if (!error) full = std::filesystem::weakly_canonical(full, error);
+		return error ? std::string(path) : full.string();
+#endif
+	}
+
+	// Whether a host path starts with another, compared as the host compares
+	// names: without regard to case on Windows.
+	bool starts_with(const std::string& text, const std::string& start)
+	{
+#ifdef _WIN32
+		return _strnicmp(text.c_str(), start.c_str(), start.size()) == 0;
+#else
+		return text.compare(0, start.size(), start) == 0;
+#endif
 	}
 
 	// A host path under the root, as the DOS path a program sees it by.
 	bool dos_path_of(const std::string& root, const char* host_path, std::string& out)
 	{
 		const std::string full = long_path(host_path);
-		if (_strnicmp(full.c_str(), root.c_str(), root.size()) != 0) return false;
+		if (!starts_with(full, root)) return false;
 		const char* rest = full.c_str() + root.size();
 		// C:\SRC2 is not under C:\SRC.
-		if (root.back() != '\\' && *rest != 0 && *rest != '\\') return false;
-		while (*rest == '\\') ++rest;
+		if (root.back() != host_separator && *rest != 0 && *rest != host_separator) return false;
+		while (*rest == host_separator) ++rest;
 		out = "C:\\";
-		for (; *rest != 0; ++rest) out += char(std::toupper(static_cast<unsigned char>(*rest)));
+		for (; *rest != 0; ++rest)
+			out += *rest == host_separator ? '\\' : char(std::toupper(static_cast<unsigned char>(*rest)));
 		return true;
 	}
 
@@ -188,20 +203,44 @@ namespace
 		return true;
 	}
 
+	// Whether an entry of a variable is a path on the host, from its root.
+	bool host_absolute(const std::string& entry)
+	{
+#ifdef _WIN32
+		return entry.size() >= 3 && std::isalpha(static_cast<unsigned char>(entry[0])) && entry[1] == ':' &&
+		       (entry[2] == '\\' || entry[2] == '/');
+#else
+		return !entry.empty() && entry[0] == '/';
+#endif
+	}
+
+	// What separates the entries of a list in a variable: ';' on Windows, and
+	// ':' on Linux - unless the value is written DOS's way, C:\INC;C:\LIB,
+	// when it is DOS's own.
+	char list_separator(const char* value)
+	{
+#ifdef _WIN32
+		(void)value;
+		return ';';
+#else
+		return std::strpbrk(value, ";\\") != nullptr ? ';' : ':';
+#endif
+	}
+
 	// A variable's value with its host paths moved onto drive C:. A list is
 	// done entry by entry, and an entry outside the root, or one no DOS
 	// program could use, is left out.
 	std::string translate(const std::string& root, const char* value)
 	{
+		const char separator = list_separator(value);
 		std::string out;
 		for (const char* p = value;;)
 		{
-			const char* end = std::strchr(p, ';');
+			const char* end = std::strchr(p, separator);
 			const std::string entry(p, end != nullptr ? size_t(end - p) : std::strlen(p));
-			const bool absolute = entry.size() >= 3 && std::isalpha(static_cast<unsigned char>(entry[0])) &&
-			                      entry[1] == ':' && (entry[2] == '\\' || entry[2] == '/');
 			std::string mapped = entry;
-			if (absolute && (!dos_path_of(root, entry.c_str(), mapped) || !dos_can_name(mapped))) mapped.clear();
+			if (host_absolute(entry) && (!dos_path_of(root, entry.c_str(), mapped) || !dos_can_name(mapped)))
+				mapped.clear();
 			if (!mapped.empty())
 			{
 				if (!out.empty()) out += ';';
@@ -235,23 +274,31 @@ namespace
 
 	bool read_whole_file(const char* path, std::vector<uint8_t>& data)
 	{
-		FILE* file = nullptr;
-		if (fopen_s(&file, path, "rb") != 0 || file == nullptr) return false;
-		uint8_t buffer[65536];
-		for (;;)
-		{
-			const size_t got = fread(buffer, 1, sizeof(buffer), file);
-			data.insert(data.end(), buffer, buffer + got);
-			if (got < sizeof(buffer)) break;
-		}
-		fclose(file);
+		std::ifstream file(path, std::ios::binary);
+		if (!file) return false;
+		data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 		return !data.empty();
 	}
 
 	bool exists(const std::string& path)
 	{
-		const DWORD attributes = GetFileAttributesA(path.c_str());
-		return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+		std::error_code error;
+		return std::filesystem::exists(path, error) && !std::filesystem::is_directory(path, error);
+	}
+
+	// The value of one of the host's environment variables.
+	bool host_variable(const std::string& name, std::string& value)
+	{
+#ifdef _WIN32
+		char text[4096] = {};
+		if (GetEnvironmentVariableA(name.c_str(), text, sizeof(text)) == 0) return false;
+		value = text;
+#else
+		const char* text = std::getenv(name.c_str());
+		if (text == nullptr) return false;
+		value = text;
+#endif
+		return true;
 	}
 }
 
@@ -320,16 +367,27 @@ int run_dos_program(int argc, char** argv)
 		return 1;
 	}
 
-	// The program, with .COM and then .EXE tried if it was named without one.
+	// The program, with .COM and then .EXE tried if it was named without one -
+	// in either case, where the host's names have case.
 	std::string program = argv[i++];
 	const size_t separator = program.find_last_of("\\/");
 	if (program.find('.', separator == std::string::npos ? 0 : separator) == std::string::npos)
-		program += exists(program + ".COM") ? ".COM" : ".EXE";
+	{
+		std::string named = program + ".EXE";
+		for (const char* extension : {".COM", ".com", ".EXE", ".exe"})
+		{
+			if (!exists(program + extension)) continue;
+			named = program + extension;
+			break;
+		}
+		program = named;
+	}
 	if (dump) return show_info(program.c_str());
 
-	char cwd[MAX_PATH] = {};
-	GetCurrentDirectoryA(MAX_PATH, cwd);
-	if (root.empty()) root = std::string(cwd, 3); // "C:\"
+	std::error_code error;
+	const std::filesystem::path current = std::filesystem::current_path(error);
+	const std::string cwd = current.string();
+	if (root.empty()) root = current.root_path().string(); // "C:\", or "/"
 
 	runner_host host;
 	if (!host.set_root(root.c_str()))
@@ -339,14 +397,12 @@ int run_dos_program(int argc, char** argv)
 	}
 	root = long_path(host.root());
 	host.set_verbose(verbose);
-	// Byte for byte both ways: a program's CR LF must not become CR CR LF.
-	_setmode(0, _O_BINARY);
-	_setmode(1, _O_BINARY);
-	_setmode(2, _O_BINARY);
+	terminal console;
+	host.attach(&console);
 
 	std::string dos_program;
 	std::string dos_cwd;
-	if (!dos_path_of(root, program.c_str(), dos_program) || !dos_path_of(root, cwd, dos_cwd))
+	if (!dos_path_of(root, program.c_str(), dos_program) || !dos_path_of(root, cwd.c_str(), dos_cwd))
 	{
 		fprintf(stderr, "demu: %s and the current directory have to be inside %s\n", program.c_str(), root.c_str());
 		return 1;
@@ -378,12 +434,7 @@ int run_dos_program(int argc, char** argv)
 		for (char& ch : variable) ch = char(std::toupper(static_cast<unsigned char>(ch)));
 		std::string value;
 		if (equals != std::string::npos) value = assignment.substr(equals + 1);
-		else
-		{
-			char host_value[4096] = {};
-			if (GetEnvironmentVariableA(variable.c_str(), host_value, sizeof(host_value)) == 0) return;
-			value = host_value;
-		}
+		else if (!host_variable(variable, value)) return;
 		value = translate(root, value.c_str());
 		if (!value.empty()) variables.push_back(variable + "=" + value);
 	};

@@ -8,17 +8,20 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 
+#include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <io.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <direct.h>
-#include <ctype.h>
-#include <windows.h>
 
 #include "lib-omf.h"
+
+/* The longest path a name is kept in: Windows' MAX_PATH, or the system's. */
+#ifdef _WIN32
+#define LIB_PATH_MAX 260
+#else
+#define LIB_PATH_MAX PATH_MAX
+#endif
 
 int omf_lib_verbose = 0;
 int (*omf_lib_map)(const char* name, char* host_path, int size) = NULL;
@@ -27,11 +30,19 @@ int (*omf_lib_map)(const char* name, char* host_path, int size) = NULL;
  * or symbols than the tables hold. Any of them makes LIB's exit code 1. */
 static int failures = 0;
 
+/* Whether two module names are the same, ignoring case as LIB does. */
+static int sameName(const char* a, const char* b)
+{
+	for (; *a && *b; ++a, ++b)
+		if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) return 0;
+	return *a == *b;
+}
+
 /* Opens a file by the name LIB was given, through the host's mapping when
  * there is one; a name it refuses is not opened. */
 static FILE* libOpen(const char* name, const char* mode)
 {
-	char host[MAX_PATH];
+	char host[LIB_PATH_MAX];
 	if (omf_lib_map == NULL) return fopen(name, mode);
 	if (!omf_lib_map(name, host, (int)sizeof(host))) return NULL;
 	return fopen(host, mode);
@@ -80,7 +91,7 @@ struct libModule
 	unsigned char* data;
 	int size;
 	int page; /* page number in library where this module starts */
-	char name[MAX_PATH];
+	char name[LIB_PATH_MAX];
 };
 
 #define MAX_MODULES 256
@@ -272,14 +283,14 @@ static int writeDictionary(FILE* fp, int numBlocks)
 
 static int readObjFile(const char* path, unsigned char** outData, int* outSize)
 {
-	char fullPath[MAX_PATH];
-	_snprintf(fullPath, sizeof(fullPath), "%s", path);
+	char fullPath[LIB_PATH_MAX];
+	snprintf(fullPath, sizeof(fullPath), "%s", path);
 	fullPath[sizeof(fullPath) - 1] = '\0';
 
 	/* Add .OBJ extension if not present */
 	if (!strrchr(path, '.'))
 	{
-		_snprintf(fullPath, sizeof(fullPath), "%s.OBJ", path);
+		snprintf(fullPath, sizeof(fullPath), "%s.OBJ", path);
 		fullPath[sizeof(fullPath) - 1] = '\0';
 	}
 
@@ -287,7 +298,7 @@ static int readObjFile(const char* path, unsigned char** outData, int* outSize)
 	if (!f)
 	{
 		/* Try lowercase */
-		_snprintf(fullPath, sizeof(fullPath), "%s.obj", path);
+		snprintf(fullPath, sizeof(fullPath), "%s.obj", path);
 		fullPath[sizeof(fullPath) - 1] = '\0';
 		f = libOpen(fullPath, "rb");
 	}
@@ -335,10 +346,10 @@ static int readExistingLib(const char* path)
 		fclose(f);
 		return -1;
 	}
-	fread(data, 1, fileSize, f);
+	const size_t got = fread(data, 1, fileSize, f);
 	fclose(f);
 
-	if (fileSize < 3 || data[0] != LIB_HEADER)
+	if (fileSize < 3 || got != (size_t)fileSize || data[0] != LIB_HEADER)
 	{
 		free(data);
 		return -1;
@@ -377,7 +388,7 @@ static int readExistingLib(const char* path)
 			modules[moduleCount].size = modSize;
 			/* Extract module name from THEADR */
 			int nameLen = data[modStart + 3];
-			if (nameLen > 0 && nameLen < MAX_PATH - 1)
+			if (nameLen > 0 && nameLen < LIB_PATH_MAX - 1)
 			{
 				memcpy(modules[moduleCount].name, data + modStart + 4, nameLen);
 				modules[moduleCount].name[nameLen] = '\0';
@@ -554,24 +565,24 @@ static int findModule(const char* name)
 	for (int i = 0; i < moduleCount; i++)
 	{
 		/* Compare module name (may have extension) */
-		char baseName[MAX_PATH];
+		char baseName[LIB_PATH_MAX];
 		const char* p = modules[i].name;
 		const char* slash = strrchr(p, '\\');
 		if (slash) p = slash + 1;
 		const char* fsl = strrchr(p, '/');
 		if (fsl) p = fsl + 1;
-		_snprintf(baseName, sizeof(baseName), "%s", p);
+		snprintf(baseName, sizeof(baseName), "%s", p);
 		baseName[sizeof(baseName) - 1] = '\0';
 		char* dot = strrchr(baseName, '.');
 		if (dot) *dot = '\0';
 
-		char searchName[MAX_PATH];
-		_snprintf(searchName, sizeof(searchName), "%s", name);
+		char searchName[LIB_PATH_MAX];
+		snprintf(searchName, sizeof(searchName), "%s", name);
 		searchName[sizeof(searchName) - 1] = '\0';
 		char* sdot = strrchr(searchName, '.');
 		if (sdot) *sdot = '\0';
 
-		if (_stricmp(baseName, searchName) == 0) return i;
+		if (sameName(baseName, searchName)) return i;
 	}
 	return -1;
 }
@@ -605,8 +616,8 @@ static void addModule(const char* name)
 	}
 	modules[moduleCount].data = data;
 	modules[moduleCount].size = size;
-	_snprintf(modules[moduleCount].name, MAX_PATH, "%s", name);
-	modules[moduleCount].name[MAX_PATH - 1] = '\0';
+	snprintf(modules[moduleCount].name, LIB_PATH_MAX, "%s", name);
+	modules[moduleCount].name[LIB_PATH_MAX - 1] = '\0';
 	moduleCount++;
 }
 
@@ -633,9 +644,9 @@ int omf_lib(const char* args)
 	if (*p == '@')
 	{
 		p++;
-		char rspPath[MAX_PATH];
+		char rspPath[LIB_PATH_MAX];
 		int ri = 0;
-		while (*p && *p != ' ' && *p != '\t' && *p != ';' && ri < MAX_PATH - 1) rspPath[ri++] = *p++;
+		while (*p && *p != ' ' && *p != '\t' && *p != ';' && ri < LIB_PATH_MAX - 1) rspPath[ri++] = *p++;
 		rspPath[ri] = '\0';
 
 		FILE* rsp = libOpen(rspPath, "r");
@@ -650,7 +661,7 @@ int omf_lib(const char* args)
 		   Line 2: y (confirm overwrite)
 		   Lines 3+: +moduleName& (& = continuation)
 		   Last line: listfile; */
-		char libName[MAX_PATH] = "";
+		char libName[LIB_PATH_MAX] = "";
 		char line[1024];
 		int lineNum = 0;
 
@@ -663,13 +674,13 @@ int omf_lib(const char* args)
 			lineNum++;
 			if (lineNum == 1)
 			{
-				_snprintf(libName, sizeof(libName), "%s", line);
+				snprintf(libName, sizeof(libName), "%s", line);
 				libName[sizeof(libName) - 1] = '\0';
 				/* Add .lib if no extension */
 				if (!strchr(libName, '.'))
 				{
 					int ll = (int)strlen(libName);
-					if (ll + 4 < MAX_PATH) strcat(libName, ".lib");
+					if (ll + 4 < LIB_PATH_MAX) snprintf(libName + ll, sizeof(libName) - (size_t)ll, ".lib");
 				}
 				continue;
 			}
@@ -705,10 +716,10 @@ int omf_lib(const char* args)
 				if (*op == '+')
 				{
 					op++;
-					char modName[MAX_PATH];
+					char modName[LIB_PATH_MAX];
 					int mi = 0;
 					while (*op && *op != '+' && *op != '-' && *op != ' ' && *op != '\t' && *op != ';' && *op != '&' &&
-					       mi < MAX_PATH - 1)
+					       mi < LIB_PATH_MAX - 1)
 						modName[mi++] = *op++;
 					modName[mi] = '\0';
 					/* Trim trailing whitespace */
@@ -723,9 +734,9 @@ int omf_lib(const char* args)
 					{
 						/* Replace */
 						op++;
-						char modName[MAX_PATH];
+						char modName[LIB_PATH_MAX];
 						int mi = 0;
-						while (*op && *op != '+' && *op != '-' && *op != ' ' && *op != ';' && mi < MAX_PATH - 1)
+						while (*op && *op != '+' && *op != '-' && *op != ' ' && *op != ';' && mi < LIB_PATH_MAX - 1)
 							modName[mi++] = *op++;
 						modName[mi] = '\0';
 						int idx = findModule(modName);
@@ -735,9 +746,9 @@ int omf_lib(const char* args)
 					else
 					{
 						/* Delete */
-						char modName[MAX_PATH];
+						char modName[LIB_PATH_MAX];
 						int mi = 0;
-						while (*op && *op != '+' && *op != '-' && *op != ' ' && *op != ';' && mi < MAX_PATH - 1)
+						while (*op && *op != '+' && *op != '-' && *op != ' ' && *op != ';' && mi < LIB_PATH_MAX - 1)
 							modName[mi++] = *op++;
 						modName[mi] = '\0';
 						int idx = findModule(modName);
@@ -767,18 +778,18 @@ int omf_lib(const char* args)
 	}
 
 	/* Command-line mode: lib libname[+obj1+obj2...] [operations],listfile; */
-	char libName[MAX_PATH] = "";
+	char libName[LIB_PATH_MAX] = "";
 	int li = 0;
 
 	/* Parse library name (may include +obj... for create mode) */
-	while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ';' && *p != '+' && *p != '-' && li < MAX_PATH - 1)
+	while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ';' && *p != '+' && *p != '-' && li < LIB_PATH_MAX - 1)
 		libName[li++] = *p++;
 	libName[li] = '\0';
 
 	/* Add .lib extension if needed */
 	if (!strchr(libName, '.'))
 	{
-		if (li + 4 < MAX_PATH) strcat(libName, ".lib");
+		if (li + 4 < LIB_PATH_MAX) snprintf(libName + li, sizeof(libName) - (size_t)li, ".lib");
 	}
 
 	/* Try to read existing library */
@@ -791,10 +802,10 @@ int omf_lib(const char* args)
 		{
 			p++;
 			while (*p == ' ' || *p == '\t') p++;
-			char modName[MAX_PATH];
+			char modName[LIB_PATH_MAX];
 			int mi = 0;
 			while (*p && *p != '+' && *p != '-' && *p != ',' && *p != ';' && *p != ' ' && *p != '\t' &&
-			       mi < MAX_PATH - 1)
+			       mi < LIB_PATH_MAX - 1)
 				modName[mi++] = *p++;
 			modName[mi] = '\0';
 			while (mi > 0 && (unsigned char)modName[mi - 1] <= ' ') modName[--mi] = '\0';
@@ -809,10 +820,10 @@ int omf_lib(const char* args)
 			{
 				p++;
 				while (*p == ' ' || *p == '\t') p++;
-				char modName[MAX_PATH];
+				char modName[LIB_PATH_MAX];
 				int mi = 0;
 				while (*p && *p != '+' && *p != '-' && *p != ',' && *p != ';' && *p != ' ' && *p != '\t' &&
-				       mi < MAX_PATH - 1)
+				       mi < LIB_PATH_MAX - 1)
 					modName[mi++] = *p++;
 				modName[mi] = '\0';
 				int idx = findModule(modName);
@@ -821,10 +832,10 @@ int omf_lib(const char* args)
 			}
 			else
 			{
-				char modName[MAX_PATH];
+				char modName[LIB_PATH_MAX];
 				int mi = 0;
 				while (*p && *p != '+' && *p != '-' && *p != ',' && *p != ';' && *p != ' ' && *p != '\t' &&
-				       mi < MAX_PATH - 1)
+				       mi < LIB_PATH_MAX - 1)
 					modName[mi++] = *p++;
 				modName[mi] = '\0';
 				int idx = findModule(modName);

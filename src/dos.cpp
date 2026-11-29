@@ -76,8 +76,10 @@ namespace
 
 	void merge_free_blocks(machine_state& s)
 	{
+		// Bounded by twice the blocks the first megabyte could hold, so a chain
+		// a program has scribbled over cannot hold DOS in a loop.
 		uint16_t mcb = s.dos.first_mcb;
-		while (mcb_type(s, mcb) == 'M')
+		for (int guard = 0; guard < 0x20000 && mcb_type(s, mcb) == 'M'; ++guard)
 		{
 			const uint16_t next = uint16_t(mcb + mcb_size(s, mcb) + 1);
 			if (mcb_owner(s, mcb) == 0 && mcb_owner(s, next) == 0)
@@ -795,22 +797,27 @@ namespace
 		d.return_type = type;
 
 		// What a process hooked is put back as it was when it started, and
-		// unless it stays resident its files are closed: a program that leaves
-		// them open has DOS close them.
+		// unless it stays resident its files are closed and its memory freed:
+		// a program that leaves them open or allocated has DOS release them,
+		// for its parent or, for the first program, for what the host runs
+		// next and MEM at the prompt.
 		const uint16_t psp = d.psp_segment;
 		for (int i = 0; i < 3; ++i)
 		{
 			mem_write16(s, uint32_t(0x22 + i) * 4, read16(s, psp, uint16_t(0x0a + i * 4)));
 			mem_write16(s, uint32_t(0x22 + i) * 4 + 2, read16(s, psp, uint16_t(0x0c + i * 4)));
 		}
-		if (type != 3) close_handles(s, psp);
+		if (type != 3)
+		{
+			close_handles(s, psp);
+			free_owned_memory(s, psp);
+		}
 
 		if (d.exec_depth > 0)
 		{
 			// A child process ending hands control back to its parent rather
 			// than to the host.
 			const dos_exec_frame& frame = d.exec_stack[--d.exec_depth];
-			if (type != 3) free_owned_memory(s, psp);
 			s.cpu = frame.cpu;
 			d.psp_segment = frame.psp;
 			d.dta = frame.dta;
@@ -1957,7 +1964,8 @@ bool dos_interrupt(machine_state& s, uint8_t vector)
 		else if (s.host->directory_exists(path))
 		{
 			const int drive = (path[0] - 'A') < 3 ? (path[0] - 'A') : 2;
-			snprintf(d.cwd[drive], sizeof(d.cwd[drive]), "%s", path + 2);
+			// DOS keeps no more of a current directory than its 64 bytes.
+			snprintf(d.cwd[drive], sizeof(d.cwd[drive]), "%.*s", int(sizeof(d.cwd[drive]) - 1), path + 2);
 			ok = true;
 		}
 		if (!ok)

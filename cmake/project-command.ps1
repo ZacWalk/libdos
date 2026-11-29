@@ -1,9 +1,9 @@
 #requires -Version 7.4
 # dd project command backing script for libdos.
 #
-# Ported from the pre-dd bespoke driver. Compiles a C source with libdos's own C
-# compiler and runs it, either natively in-process (--ccnative) or by emitting an
-# executable first (--ccexe). Build the CLI with `dd build` before invoking this.
+# Compiles a C source for DOS with ddc, through demu --ccbench, and runs it in
+# the emulator: the program's size, its exit code and the instructions and
+# cycles it took. Build the CLI with `dd build` before invoking this.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
@@ -20,20 +20,16 @@ $config = if ($p.config) { [string]$p.config } else { 'release' }
 $suffix = if ($config -eq 'debug') { '-d' } else { '' }
 $ext = if ($IsWindows) { '.exe' } else { '' }
 $cli = Join-Path $root "exe/demu$suffix$ext"
+$cpu = if ($p.cpu) { [string]$p.cpu } else { '8086' }
+if ($cpu -notin @('8086', '386')) { throw 'The processor is 8086 or 386.' }
 
-$source = if ($p.source) { [string]$p.source } else { 'cc/bench/bench.c' }
+$source = if ($p.source) { [string]$p.source } else { 'dos/bench/bench.c' }
 $sourcePath = [IO.Path]::GetFullPath((Join-Path $root $source))
 if (-not $sourcePath.StartsWith([IO.Path]::GetFullPath($root), $(if ($IsWindows) { 'OrdinalIgnoreCase' } else { 'Ordinal' }))) {
     throw 'Benchmark source must live inside the project.'
 }
 
-$emitExe = [bool]$p.exe
-# dd wants the files a command wrote as project-relative paths.
-$programRelative = 'exe/' + [IO.Path]::GetFileNameWithoutExtension($sourcePath) + $ext
-$program = Join-Path $root $programRelative
-
-$plan = @{ command = 'bench'; cli = $cli; source = $source; mode = $(if ($emitExe) { 'ccexe' } else { 'ccnative' }) }
-if ($emitExe) { $plan.program = $program }
+$plan = @{ command = 'bench'; cli = $cli; source = $source; cpu = $cpu }
 
 if ($request.dryRun) {
     @{ schema = 1; data = @{ status = 'planned'; plan = $plan }; files = @() } |
@@ -44,25 +40,14 @@ if ($request.dryRun) {
 if (-not (Test-Path -LiteralPath $cli)) { throw "CLI not built: $cli. Run dd build $config first." }
 if (-not (Test-Path -LiteralPath $sourcePath)) { throw "Benchmark source not found: $source" }
 
-if (-not $emitExe) {
-    $output = & $cli --ccnative $sourcePath 2>&1 | Out-String
-    $code = $LASTEXITCODE
-    @{ schema = 1; data = @{ status = 'complete'; plan = $plan; exitCode = $code; output = $output }; files = @() } |
-        ConvertTo-Json -Depth 10 -Compress | Write-Output
-    exit $code
+$output = & $cli --ccbench $sourcePath --cpu $cpu 2>&1 | Out-String
+$code = $LASTEXITCODE
+$data = @{ status = 'complete'; plan = $plan; exitCode = $code; output = $output }
+# The program's exit code is its answer, not a verdict; demu's own is the verdict.
+if ($output -match 'exit code (\d+), (\d+) instructions, (\d+) cycles') {
+    $data.answer = [int]$Matches[1]
+    $data.instructions = [long]$Matches[2]
+    $data.cycles = [long]$Matches[3]
 }
-
-$compile = & $cli --ccexe $sourcePath -o $program 2>&1 | Out-String
-if ($LASTEXITCODE -ne 0) {
-    [Console]::Error.WriteLine($compile)
-    exit $LASTEXITCODE
-}
-$run = & $program 2>&1 | Out-String
-$answer = $LASTEXITCODE
-
-# The benchmark's return value is its answer, not a verdict. Only a fault, which
-# surfaces as a status code rather than a small number, counts as a failure here.
-$failed = $answer -lt 0 -or $answer -gt 255
-@{ schema = 1; data = @{ status = 'complete'; plan = $plan; answer = $answer; compile = $compile; output = $run }
-    files = @($programRelative) } | ConvertTo-Json -Depth 10 -Compress | Write-Output
-exit $(if ($failed) { 1 } else { 0 })
+@{ schema = 1; data = $data; files = @() } | ConvertTo-Json -Depth 10 -Compress | Write-Output
+exit $code

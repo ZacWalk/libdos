@@ -1,49 +1,71 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.24)
 
-# cc/ is C; everything else is C++.
+# cli/lib-omf.c and ddc, the C compiler demu embeds, are C; everything else is
+# C++.
 project(libdos LANGUAGES C CXX VERSION 1.0.0)
 
-if(NOT MSVC)
-    message(FATAL_ERROR "libdos targets the Windows SDK through MSVC; no other toolchain is supported.")
+# Windows through MSVC, Linux through GCC: what host/, cli/ and dimg/ have
+# been written for.
+if(WIN32 AND NOT MSVC)
+    message(FATAL_ERROR "On Windows libdos builds with MSVC.")
+elseif(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "libdos builds on Windows and on Linux.")
 endif()
 
 # A project that embeds libdos gets the libraries; the executables are built
-# when libdos is the top-level project. Only dui needs the platform layer, so
-# nothing else fetches it.
-option(LIBDOS_BUILD_TOOLS "Build demu, the command line runner and test suite" ${PROJECT_IS_TOP_LEVEL})
+# when libdos is the top-level project. Only demu needs the C compiler and only
+# dui the platform layer, so nothing else fetches them.
+option(LIBDOS_BUILD_TOOLS "Build demu, the command line runner and test suite (fetches ddc)" ${PROJECT_IS_TOP_LEVEL})
 option(LIBDOS_BUILD_APP "Build dui, the windowed app (fetches libdesktop)" ${PROJECT_IS_TOP_LEVEL})
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Statically linked CRT, so the executables run with no redistributable. Set
-# before the platform layer is pulled in, so it is built the same way.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# Set before the dependencies are pulled in, so they are built the same way.
+if(MSVC)
+    # Statically linked CRT, so the executables run with no redistributable.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-set(CMAKE_C_FLAGS_DEBUG "/Od /Zi /RTC1 /D_DEBUG")
-set(CMAKE_C_FLAGS_RELEASE "/O2 /Oi /Gy /Zi /DNDEBUG")
-set(CMAKE_CXX_FLAGS_DEBUG "/Od /Zi /RTC1 /D_DEBUG")
-set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Oi /Ot /Gy /Zi /DNDEBUG")
+    set(CMAKE_C_FLAGS_DEBUG "/Od /Zi /RTC1 /D_DEBUG")
+    set(CMAKE_C_FLAGS_RELEASE "/O2 /Oi /Gy /Zi /DNDEBUG")
+    set(CMAKE_CXX_FLAGS_DEBUG "/Od /Zi /RTC1 /D_DEBUG")
+    set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Oi /Ot /Gy /Zi /DNDEBUG")
+else()
+    # Release is CMake's -O3. Debug checks what MSVC's Debug library checks -
+    # an index past the end - with libstdc++'s assertions.
+    add_compile_definitions($<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
+endif()
+
+if(LIBDOS_BUILD_TOOLS OR LIBDOS_BUILD_APP)
+    # cmake/dd-dependencies.json pins libdesktop and ddc. A sibling checkout
+    # beside this one - ../libdesktop, ../ddc - is built instead of the pin
+    # when there is one, so a green local build says nothing about the pin.
+    option(DD_SIBLINGS
+        "Build a dependency from the sibling checkout its declaration names, where one exists" ON)
+    include(FetchContent)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/.dd/dependencies.cmake")
+    set(libdos_dependencies "${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json")
+endif()
 
 if(LIBDOS_BUILD_APP)
-    # Develop against a sibling libdesktop checkout when one exists; CI and a
-    # fresh clone fall back to the pinned revision below.
-    if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_LIBDESKTOP
-       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../libdesktop/CMakeLists.txt")
-        set(FETCHCONTENT_SOURCE_DIR_LIBDESKTOP "${CMAKE_CURRENT_SOURCE_DIR}/../libdesktop"
-            CACHE PATH "Local libdesktop checkout to build against")
-    endif()
-
-    include(FetchContent)
-    FetchContent_Declare(libdesktop
-        GIT_REPOSITORY https://github.com/ZacWalk/libdesktop.git
-        GIT_TAG        d172a12c6e3df0831a641133b96d073559a99db5
-    )
+    dd_dependency_arguments("${libdos_dependencies}" libdesktop libdesktop_acquisition)
+    FetchContent_Declare(libdesktop ${libdesktop_acquisition})
     FetchContent_MakeAvailable(libdesktop)
 endif()
 
-# The emulator. Platform independent: no Windows headers and no file system.
+# libdos's own targets build without warnings: /W4 under MSVC, -Wall -Wextra
+# under GCC.
+function(libdos_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /MP)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endif()
+endfunction()
+
+# The emulator. Platform independent: no operating system headers and no file
+# system.
 add_library(libdos STATIC
     src/bios.cpp
     src/chips.cpp
@@ -60,38 +82,44 @@ add_library(libdos STATIC
 
 target_include_directories(libdos PUBLIC src)
 
-# The C compiler for 16-bit DOS. Platform independent too, and it opens no
-# files: a caller supplies source text through cc_sources.
-add_library(libdos_cc STATIC
-    cc/emit.c
-    cc/emit-x64.c
-    cc/gen.cpp
-    cc/lex.c
-    cc/support.c
-)
-
-target_include_directories(libdos_cc PUBLIC cc)
-
 # Bootable DOS disk images - floppies and partitioned hard disks - and reading
 # them back. Platform independent as well: a caller supplies the files' bytes
 # and a sink or a source for the sectors.
 add_library(libdos_disk STATIC disk/disk-image.cpp)
 target_include_directories(libdos_disk PUBLIC disk)
 
-# The Windows implementation of host_services: one directory presented to the
-# emulated program as its whole drive. Shared by demu and dui.
-add_library(libdos_host STATIC host/host-win32.cpp)
+# host_services over a folder: one directory presented to the emulated program
+# as its whole drive. Shared by demu and dui. Standard C++ but for the calls in
+# the operating system's own file.
+add_library(libdos_host STATIC host/folder-host.cpp)
+if(WIN32)
+    target_sources(libdos_host PRIVATE host/host-win32.cpp)
+else()
+    target_sources(libdos_host PRIVATE host/host-posix.cpp)
+endif()
 target_link_libraries(libdos_host PUBLIC libdos)
 
-set(libdos_targets libdos libdos_cc libdos_disk libdos_host)
+set(libdos_targets libdos libdos_disk libdos_host)
 set(libdos_executables)
 
 if(LIBDOS_BUILD_TOOLS)
+    # ddc compiles C for 16-bit DOS in demu's own process: demu hands it the
+    # source and what it includes, and gets the .COM back.
+    dd_dependency_arguments("${libdos_dependencies}" ddc ddc_acquisition)
+    FetchContent_Declare(ddc ${ddc_acquisition})
+    FetchContent_MakeAvailable(ddc)
+
     # demu: the command line runner, debugger and test suite. Runs a DOS
-    # program headlessly, inspects, disassembles and traces one. Deliberately
-    # uses no platform layer.
+    # program headlessly, inspects, disassembles and traces one, and compiles
+    # C for DOS. Deliberately uses no platform layer: its console is the
+    # system's own terminal.
     add_executable(demu cli/main.cpp cli/runner.cpp cli/boot.cpp cli/lib-omf.c)
-    target_link_libraries(demu PRIVATE libdos libdos_cc libdos_disk libdos_host)
+    if(WIN32)
+        target_sources(demu PRIVATE cli/terminal-win32.cpp)
+    else()
+        target_sources(demu PRIVATE cli/terminal-posix.cpp)
+    endif()
+    target_link_libraries(demu PRIVATE libdos libdos_disk libdos_host ddc::core)
 
     # dimg: makes bootable floppy and hard disk images, lists what is on one
     # and copies files out.
@@ -117,18 +145,21 @@ if(LIBDOS_BUILD_APP)
     list(APPEND libdos_executables dui)
 endif()
 
-# libdos's own targets build without warnings at /W4.
 foreach(target ${libdos_targets})
-    target_compile_options(${target} PRIVATE /W4 /MP)
+    libdos_warnings(${target})
 endforeach()
 
 foreach(target ${libdos_executables})
-    target_link_options(${target} PRIVATE
-        /DEBUG
-        $<$<CONFIG:Release>:/OPT:REF>
-        $<$<CONFIG:Release>:/OPT:ICF>
-    )
+    if(MSVC)
+        target_link_options(${target} PRIVATE
+            /DEBUG
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>
+        )
+    endif()
 
+    # exe/dui.exe and exe/demu-d.exe on Windows; exe/dui and exe/demu-d on
+    # Linux.
     set_target_properties(${target} PROPERTIES
         DEBUG_POSTFIX -d
         RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/exe"
@@ -142,20 +173,31 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     add_executable(libdos_host_header_test host/host-header-test.cpp)
-    target_compile_options(libdos_host_header_test PRIVATE /W4)
+    libdos_warnings(libdos_host_header_test)
     add_test(NAME host_header_boundary COMMAND libdos_host_header_test)
     set_tests_properties(host_header_boundary PROPERTIES TIMEOUT 30 LABELS "libdos;headless")
-    # The gates: demu's behavioural suite, then dui's offscreen self-check. A
-    # new check of src/ or cc/ goes in the demu suite; there is no separate
+    # The gates: demu's behavioural suite, dimg's round trip through image
+    # files, then dui's offscreen self-check. A new check of src/, disk/ or of
+    # the programs ddc compiles goes in the demu suite; there is no separate
     # unit test binary.
     if(LIBDOS_BUILD_TOOLS)
         add_test(NAME demu_suite COMMAND demu --test)
         set_tests_properties(demu_suite PROPERTIES
             TIMEOUT 120 LABELS "libdos;headless" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+        add_test(NAME dimg_round_trip COMMAND "${CMAKE_COMMAND}" "-DDIMG=$<TARGET_FILE:dimg>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/dimg-test" -P "${PROJECT_SOURCE_DIR}/cmake/dimg-test.cmake")
+        set_tests_properties(dimg_round_trip PROPERTIES TIMEOUT 60 LABELS "libdos;headless")
     endif()
     if(LIBDOS_BUILD_APP)
         add_test(NAME dui_selftest COMMAND dui -test)
         set_tests_properties(dui_selftest PROPERTIES
             TIMEOUT 120 LABELS "libdos;headless" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+        # SDL's offscreen video and silent audio, so the self-check needs no
+        # display or sound device.
+        if(NOT WIN32)
+            set_tests_properties(dui_selftest PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy")
+        endif()
+        # dui's agent session, driven as an agent drives it, out of sight.
+        libdesktop_add_agent_test(dui LABELS "libdos;headless")
     endif()
 endif()
