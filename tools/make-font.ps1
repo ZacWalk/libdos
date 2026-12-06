@@ -1,4 +1,4 @@
-# Regenerates src/rom-font.cpp, the 8x8 character generator the text modes
+# Regenerates src/emu/rom-font.cpp, the 8x8 character generator the text modes
 # render from.
 #
 # Codes 0-127 are the IBM PC BIOS font, taken from the VGA text renderer posted
@@ -7,7 +7,7 @@
 # line-drawing set are generated here instead - they are geometric, so the
 # exact shapes fall out of which edges each character reaches.
 #
-#   .\tools\make-font.ps1              # writes src\rom-font.cpp
+#   .\tools\make-font.ps1              # writes src\emu\rom-font.cpp
 #   .\tools\make-font.ps1 -Preview 65  # prints one glyph as ASCII art
 
 [CmdletBinding()]
@@ -184,6 +184,6 @@ $($lines -join "`r`n")
 };
 "@
 
-$output = Join-Path $PSScriptRoot '..\src\rom-font.cpp'
+$output = Join-Path $PSScriptRoot '..' 'src' 'emu' 'rom-font.cpp'
 Set-Content -Path $output -Value $body -Encoding ASCII
 Write-Host "Wrote $output"

@@ -8,11 +8,12 @@ The three executables a build puts in `exe/` and every release zip holds
 
 Drop a program or a folder onto the window, open one through **File**, or pass
 one on the command line: its folder becomes drive C:, and nothing outside it is
-reachable. DOS sees the folder the same way on Windows and Linux - 8.3 names
-found whatever their case, long names by an alias
-([the folder host](design.md#the-folder-host)). A file that is not a `.exe` or
-`.com` is refused, leaving what runs alone. On Linux dui runs on libdesktop's
-SDL3 backend, with its drawn Open dialogs.
+reachable. Pass `-r <dir> <program>` to mount `<dir>` as drive C: while running
+a program stored elsewhere (as `.\dd.ps1 xtree` does). DOS sees the folder the
+same way on Windows and Linux - 8.3 names found whatever their case, long names
+by an alias ([the folder host](design.md#the-folder-host)). A file that is not
+a `.exe` or `.com` is refused, leaving what runs alone. On Linux dui runs on
+libdesktop's SDL3 backend, with its drawn Open dialogs.
 
 With no program running you get a command prompt:
 
@@ -55,14 +56,11 @@ time is not caught up.
 
 `dui -mcp [program or folder]` serves dui's window to an agent - a test, or a
 model working for you - as every libdesktop application does
-([libdesktop's docs/agent.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md)):
-out of sight and silent unless `-mcp-ui:visible` asks for the window, and
-**Machine > Sound** turns the sound on. Since a session opens no file picker,
-`dos_open` opens a program or a folder as a drop does. `ui_state` gives the
-program, the video mode, pause, sound, the drive's folder and, in a text mode,
-the screen's text. `ui_input`'s `press` and `hold` steps type and hold keys on
-the emulated keyboard, and `key-down` holds Shift or Ctrl as a key of its own,
-which a program reading the keyboard needs. Exit is left to the user.
+([docs/mcp.md](mcp.md) and
+[libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md)):
+out of sight and silent unless `-mcp-ui:visible` asks for the window. It adds
+`dos_open`, `dos_type`, `dos_wait`, `dos_mouse`, `dos_step` and `dos_debug` so
+an agent can launch, drive, wait on and debug DOS programs directly.
 
 ## demu
 
@@ -207,27 +205,32 @@ that machine.
 
 ## Building DOS programs
 
-demu compiles C into a DOS `.COM` with [ddc](https://github.com/ZacWalk/ddc),
-which it embeds: most of C11 and much of C23 - 32-bit `long`, 64-bit
-`long long`, structures assigned whole, function pointers and varargs - but no
-floating point at run time, no structure passed by value, and only the tiny
-model, one `.COM` in one 64 KiB segment. [dos-programs.md](dos-programs.md) has
-demu's options, the headers and C library, and the builtins, and ddc's
+demu compiles C into a DOS `.COM` or small-model MZ `.EXE` with
+[ddc](https://github.com/ZacWalk/ddc), which it embeds: most of C11 and much of
+C23 - 32-bit `long`, 64-bit `long long`, structures assigned whole, function
+pointers and varargs - with no floating point at run time and no structure
+passed by value. [dos-programs.md](dos-programs.md) has demu's options, the
+headers and C library, and the builtins, and ddc's
 [docs/dos.md](https://github.com/ZacWalk/ddc/blob/main/docs/dos.md) what it
 accepts for DOS.
 
 ```powershell
-.\exe\demu.exe --cc .\shell\hello.c                        # writes hello.COM
+.\exe\demu.exe --cc .\examples\hello\hello.c               # writes hello.COM
 .\exe\demu.exe --cc prog.c dos\lib\libc.c -I dos\include   # with the C library
+.\exe\demu.exe --cc .\examples\xtree\xtree.c .\examples\xtree\dosio.c .\examples\xtree\tree.c .\examples\xtree\screen.c .\examples\xtree\ops.c --stack 3072 -o XTREE.EXE
 ```
 
-`shell/shell.c` is a DOS command interpreter built this way, following
+`examples/xtree/` is a lightweight 8088 XTree tree-and-file manager built as a
+small-model MZ `.EXE` (~39 KiB on disk, ~93 KiB RAM) for IBM PC 5150 hardware
+and libdos.
+
+`examples/shell/shell.c` is a DOS command interpreter built this way, following
 COMMAND.COM's command set: a real DOS program that starts others through
 INT 21h `EXEC`.
 
 ```powershell
-.\exe\demu.exe --cc .\shell\shell.c
-copy .\shell\shell.COM .\GAME\
+.\exe\demu.exe --cc .\examples\shell\shell.c
+copy .\examples\shell\shell.COM .\GAME\
 .\exe\demu.exe --run .\GAME\SHELL.COM --args "dir" --screen
 ```
 

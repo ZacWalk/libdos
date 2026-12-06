@@ -1,6 +1,7 @@
 # Building DOS programs
 
-demu compiles C into a DOS `.COM` with [ddc](https://github.com/ZacWalk/ddc),
+demu compiles C into a DOS `.COM` or small-model MZ `.EXE` with
+[ddc](https://github.com/ZacWalk/ddc),
 an optimising C compiler it embeds as a library. ddc's
 [docs/dos.md](https://github.com/ZacWalk/ddc/blob/main/docs/dos.md) is the
 authority on the language and the target: what ddc accepts and refuses for DOS,
@@ -14,23 +15,25 @@ DOS layer against each other.
 ## Compiling
 
 ```powershell
-.\exe\demu.exe --cc .\shell\hello.c                     # writes .\shell\hello.COM
-.\exe\demu.exe --run .\shell\hello.COM --screen
+.\exe\demu.exe --cc .\examples\hello\hello.c            # writes .\examples\hello\hello.COM
+.\exe\demu.exe --run .\examples\hello\hello.COM --screen
 .\exe\demu.exe --cc main.c util.c -o PROG.COM           # two translation units, linked
 .\exe\demu.exe --cc prog.c dos\lib\libc.c -I dos\include
-.\exe\demu.exe --ccbench .\dos\bench\bench.c            # compile, run, and report the work
+.\exe\demu.exe --ccbench .\examples\bench\bench.c       # compile, run, and report the work
 ```
 
 `demu --cc` compiles each C source as a translation unit and links them into
-one program, named after the first source with `.COM` unless `-o` names it:
+one program, named after the first source with `.COM` (or `.EXE` with
+`--format exe`) unless `-o` names it:
 
 | Option | |
 |---|---|
-| `-o <file>` | Where the program goes |
+| `-o <file>` | Where the program goes; a `.exe` name selects the small-model MZ format unless `--format` says otherwise |
 | `-I <dir>` | A directory to look in for an `#include` |
 | `-D name[=value]` | Defines a macro |
 | `-O<n>` | 0 to 3; 2 unless given |
-| `--cpu <n>` | `8086`, the default, or `386`: still a 16-bit `.COM`, using what a 386 has in real mode as well |
+| `--cpu <n>` | `8086`, the default, or `386`: still 16-bit real-mode code, using what a 386 has as well |
+| `--format <fmt>` | `com` (default, tiny model) or `exe` (small-model MZ `.EXE` with separate 64 KiB code and data segments) |
 | `--stack <bytes>` | The stack above the program, 256 to 61440; 2048 unless given |
 | `--map` | Each function kept, with its address and size, largest first |
 
@@ -40,17 +43,19 @@ error makes demu exit 1. `demu --ccbench` takes the same options but `-o` and
 `--map`, runs the program from memory with an empty folder of its own as drive
 C:, removed afterwards, and reports its size, its exit code and the
 instructions and cycles it took: the cost to the guest, which the host-side
-`--bench` cannot see. `.\dd.ps1 bench` runs it on `dos/bench/bench.c`
+`--bench` cannot see. `.\dd.ps1 bench` runs it on `examples/bench/bench.c`
 ([building.md](building.md)).
 
 ## A program
 
-A program is the tiny model: code, data and stack share one 64 KiB segment,
-loaded at 100h, so there is no far pointer and a program cannot address video
-memory directly. The startup shrinks the program's memory block with INT 21h
-AH=4Ah, so that a program it starts has somewhere to load, then calls `main`
-and exits with what it returned. Storage that starts zeroed is cleared by the
-startup and takes no room in the file.
+By default a program is the tiny model (`.COM`): code, data and stack share one
+64 KiB segment, loaded at 100h. With `--format exe` (or `-o PROG.EXE`) it is the
+small model (MZ `.EXE`): code has its own 64 KiB segment (`CS`) and data,
+zeroed storage and stack share a separate 64 KiB segment (`DS = SS = ES`), for
+128 KiB total with 16-bit near pointers. In both formats the startup shrinks
+the program's memory block with INT 21h AH=4Ah, so that a program it starts or
+an AH=48h allocation has somewhere to load, clears zeroed storage (which takes
+no room in the file), calls `main` and exits with what it returned.
 
 The runtime is a handful of builtins rather than a library. Every DOS
 translation unit has them declared, a program may declare them again, as
@@ -58,14 +63,17 @@ libdos's do, and one the program never reaches is left out of it:
 
 | Builtin | What it does |
 |---|---|
-| `__int21(ax, bx, cx, dx)`, `__int21si(ax, bx, cx, dx, si)` | INT 21h, returning AX; `__cf`, `__bx`, `__cx` and `__dx` then hold the carry and what DOS left in the registers |
+| `__int21(ax, bx, cx, dx)`, `__int21si(ax, bx, cx, dx, si)`, `__int21di(ax, bx, cx, dx, di)` | INT 21h, returning AX; `__cf`, `__bx`, `__cx` and `__dx` then hold the carry and what DOS left in the registers |
 | `__int10(ax, bx, cx, dx)` | INT 10h |
 | `__int13(ax, bx, cx, dx)`, `__int13si(ax, bx, cx, dx, si)` | INT 13h |
-| `__seg()` | The program's segment, for handing DOS a far pointer |
+| `__int16(ax, bx, cx, dx)` | INT 16h (BIOS keyboard), also setting `__zf` |
+| `__seg()`, `__psp()` | The program's data segment (`DS`) and its PSP segment |
+| `__far_copy(dst_seg, dst_off, src_seg, src_off, count)` | Copies `count` bytes between arbitrary `seg:off` addresses (for video RAM, PSP, BDA, or DOS-allocated blocks) |
+| `__inb(port)`, `__outb(port, value)` | Reads or writes one byte on an x86 I/O port |
 | `__args(last)` | The address of the arguments after the parameter `last`, which `<stdarg.h>` is built on |
 
-The INT builtins put SI, DI and ES back, so a variable kept in SI or DI
-survives a BIOS call that changes them, as INT 13h AH=08h does.
+The INT builtins put SI, DI, DS and ES back, so a variable kept in SI or DI
+survives a BIOS or DOS call that changes them.
 
 ## Headers and the C library
 
@@ -90,10 +98,21 @@ before every write. What the other headers declare - `<ctype.h>`, `<conio.h>`,
 `<dos.h>`, `<i86.h>`, `<time.h>`, `<unistd.h>`, `<signal.h>` - has no
 definition.
 
-`shell/` builds without either: `dos.h` there is the small DOS interface its
-programs use instead - console, strings, files, directories and `EXEC` - for
-`shell.c`, a DOS command interpreter following COMMAND.COM's command set, and
-`hello.c` ([tools.md](tools.md#building-dos-programs)).
+`examples/shell/` and `examples/hello/` build without either: `dos.h` in
+`examples/shell/` is the small DOS interface they use instead - console,
+strings, files, directories and `EXEC` - for `shell.c`, a DOS command
+interpreter following COMMAND.COM's command set, and `hello.c`
+([tools.md](tools.md#building-dos-programs)).
+
+`examples/xtree/` is a lightweight 8088 XTree file manager built across five C
+translation units without `libc.c`, targeting real IBM PC 5150 hardware (MDA,
+CGA with snow-safe writes, and EGA/VGA) as a small-model MZ `.EXE`:
+
+```powershell
+.\dd.ps1 xtree                    # build exe/XTREE.EXE and start it in dui
+.\dd.ps1 xtree C:\DOS             # mount C:\DOS as drive C:
+.\exe\demu.exe --cc .\examples\xtree\xtree.c .\examples\xtree\dosio.c .\examples\xtree\tree.c .\examples\xtree\screen.c .\examples\xtree\ops.c --stack 3072 -o XTREE.EXE
+```
 
 ## How demu calls ddc
 
@@ -123,12 +142,12 @@ cannot compile for DOS: floating point at run time, a structure passed or
 returned by value, a program that does not fit its 64 KiB, a function nothing
 defines, `__args` of anything but a parameter, and alignment past a word.
 
-`dos/bench/bench.c` is the yardstick for the code ddc generates: the shapes a
-game's inner loops are made of, with a checksum in the exit code.
-`dos/bench/roundtrip.c` takes a file through the DOS layer and back.
+`examples/bench/bench.c` is the yardstick for the code ddc generates: the shapes
+a game's inner loops are made of, with a checksum in the exit code.
+`examples/bench/roundtrip.c` takes a file through the DOS layer and back.
 `tools/ddc-fingerprint.ps1` records the size and hash of what ddc makes of
-these, of the shell and of `hello.c`, and what the benchmark costs to run, in
-`tools/ddc-fingerprint.txt`, the same on Windows and on Linux. A difference - a
+these, of the shell, of `hello.c` and of `xtree`, and what the benchmark costs
+to run, in `tools/ddc-fingerprint.txt`, the same on Windows and on Linux. A difference - a
 new ddc pin, a sibling checkout's edits, a change to a program or a header - is
 looked at and recorded again on purpose:
 

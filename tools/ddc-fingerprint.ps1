@@ -23,14 +23,15 @@ $name = 'demu' + $(if ($Release) { '' } else { '-d' }) + $(if ($env:OS -eq 'Wind
 $cli = [System.IO.Path]::Combine($root, 'exe', $name)
 if (-not (Test-Path $cli)) { throw "$cli is not built. Run .\dd.ps1 build first." }
 
-# Each entry is compiled to a .COM; the bytes are what is being pinned.
+# Each entry is compiled to a .COM or .EXE; the bytes are what is being pinned.
 $corpus = @(
-	@{ Name = 'bench'; Source = 'dos/bench/bench.c'; Args = @() },
-	@{ Name = 'bench-386'; Source = 'dos/bench/bench.c'; Args = @('--cpu', '386') },
-	@{ Name = 'bench-O0'; Source = 'dos/bench/bench.c'; Args = @('-O0') },
-	@{ Name = 'roundtrip'; Source = 'dos/bench/roundtrip.c'; Args = @() },
-	@{ Name = 'shell'; Source = 'shell/shell.c'; Args = @() },
-	@{ Name = 'hello'; Source = 'shell/hello.c'; Args = @() }
+	@{ Name = 'bench'; Sources = @('examples/bench/bench.c'); Ext = '.com'; Args = @() },
+	@{ Name = 'bench-386'; Sources = @('examples/bench/bench.c'); Ext = '.com'; Args = @('--cpu', '386') },
+	@{ Name = 'bench-O0'; Sources = @('examples/bench/bench.c'); Ext = '.com'; Args = @('-O0') },
+	@{ Name = 'roundtrip'; Sources = @('examples/bench/roundtrip.c'); Ext = '.com'; Args = @() },
+	@{ Name = 'shell'; Sources = @('examples/shell/shell.c'); Ext = '.com'; Args = @() },
+	@{ Name = 'hello'; Sources = @('examples/hello/hello.c'); Ext = '.com'; Args = @() },
+	@{ Name = 'xtree'; Sources = @('examples/xtree/xtree.c', 'examples/xtree/dosio.c', 'examples/xtree/tree.c', 'examples/xtree/screen.c', 'examples/xtree/ops.c'); Ext = '.exe'; Args = @('--stack', '3072') }
 )
 
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('libdos-fingerprint-' + [System.IO.Path]::GetRandomFileName())
@@ -41,11 +42,16 @@ try
 {
 	foreach ($entry in $corpus)
 	{
-		$source = Join-Path $root $entry.Source
-		if (-not (Test-Path $source)) { continue }
+		$sources = @()
+		foreach ($rel in $entry.Sources)
+		{
+			$full = Join-Path $root $rel
+			if (-not (Test-Path $full)) { throw "Corpus source not found for $($entry.Name): $full" }
+			$sources += $full
+		}
 
-		$out = Join-Path $temp ($entry.Name + '.com')
-		$output = & $cli --cc $source -o $out @($entry.Args) 2>&1
+		$out = Join-Path $temp ($entry.Name + $entry.Ext)
+		$output = & $cli --cc @sources -o $out @($entry.Args) 2>&1
 		if ($LASTEXITCODE -ne 0 -or -not (Test-Path $out))
 		{
 			$lines += "{0,-16} FAILED: {1}" -f $entry.Name, ($output -join ' ')
@@ -63,7 +69,7 @@ finally
 }
 
 # What it costs to run in the emulator, which is the half a hash cannot see.
-$bench = Join-Path $root 'dos/bench/bench.c'
+$bench = Join-Path $root 'examples/bench/bench.c'
 if (Test-Path $bench)
 {
 	$report = & $cli --ccbench $bench 2>&1

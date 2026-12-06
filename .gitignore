@@ -21,8 +21,8 @@ debug_trace.log
 inspiration/
 
 # Programs built by demu --cc
-shell/*.COM
+examples/**/*.COM
+examples/**/*.EXE
 *.bmp
 # but dui's window icon on Linux
-!/app/res/app-icon.bmp
-/.dd/state/
+!/apps/dui/res/app-icon.bmp

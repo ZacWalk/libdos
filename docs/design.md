@@ -47,31 +47,31 @@ in [tools.md](tools.md), and building DOS programs with ddc in
 
 ## Shape
 
-`src/` is the emulator, behind a hard boundary from the hosts and the tools:
+`src/emu/` is the emulator, behind a hard boundary from the hosts and the tools:
 `machine`, the embeddable and non-copyable façade, owns exactly one
 `machine_state`, the whole machine as plain data.
 
-The library never opens a file. `host_services` (in `src/host.h`) is the only
-way out: a host implements it and decides what `C:\` means. That is what makes
-the emulator embeddable and what stops a program reaching outside its folder.
-Boot mode adds one more door of the same kind: the disks are `block_device`s
-(`src/block-device.h`) that a host attaches, and where their sectors live is
-again the host's business.
+The library never opens a file. `host_services` (in `src/emu/host.h`) is the
+only way out: a host implements it and decides what `C:\` means. That is what
+makes the emulator embeddable and what stops a program reaching outside its
+folder. Boot mode adds one more door of the same kind: the disks are
+`block_device`s (`src/emu/block-device.h`) that a host attaches, and where
+their sectors live is again the host's business.
 
 ### What each directory holds
 
 | Path | Contents |
 |------|----------|
-| `src/` | The emulator, platform independent. Builds `libdos`. |
-| `host/` | The host interface over a folder: one directory presented as the emulated drive, as DOS names and finds what is in it. Standard C++ but for `host-win32.cpp` and `host-posix.cpp`. Shared by demu and dui. |
-| `app/` | dui, a `ui::shell` over libdesktop's `core`, `platform`, `render` and `ui` libraries: window, drawn menu, keys, the screen's surface element and sound, its frames stepped by the shell's loop, and the agent mode libdesktop's shell serves from it. |
-| `cli/` | demu: the test suite, the debugger, `--cc`, which compiles C for DOS with ddc, the program runner (`runner.cpp`, with LIB's stand-in in `lib-omf.c` and the system's terminal in `terminal-win32.cpp` or `terminal-posix.cpp`), and boot mode's headless runner (`boot.cpp`). |
-| `disk/` | Bootable DOS disk images - FAT12 floppies and partitioned FAT12/FAT16 hard disks - and the reader that finds the files on one again, platform independent. Builds `libdos_disk`. |
-| `dimg/` | dimg, the command line for `disk/`: the files, the sparse image file and the options. |
-| `dos/` | What DOS programs build against: the headers in `dos/include` and the C library `dos/lib/libc.c`; and in `dos/bench` the benchmark and a file's round trip. C for the emulated machine, compiled by ddc. |
-| `shell/` | `dos.h` and a DOS command interpreter written in C, compiled by ddc. |
-| `tools/` | `make-font.ps1`, which regenerates the character generator in `src/rom-font.cpp`, and `ddc-fingerprint.ps1`, which pins what ddc makes of libdos's DOS programs. |
-| `docs/` | This document, [building.md](building.md), [tools.md](tools.md) and [dos-programs.md](dos-programs.md). |
+| `src/emu/` | The emulator, platform independent. Builds `libdos`. |
+| `src/disk/` | Bootable DOS disk images - FAT12 floppies and partitioned FAT12/FAT16 hard disks - and the reader that finds the files on one again, platform independent. Builds `libdos_disk`. |
+| `src/host/` | The host interface over a folder: one directory presented as the emulated drive, as DOS names and finds what is in it. Standard C++ but for `host-win32.cpp` and `host-posix.cpp`. Shared by demu and dui. Builds `libdos_host`. |
+| `apps/dui/` | dui, a `ui::shell` over libdesktop's `core`, `platform`, `render` and `ui` libraries: window, drawn menu, keys, the screen's surface element and sound, its frames stepped by the shell's loop, and the agent mode libdesktop's shell serves from it. |
+| `apps/demu/` | demu: the test suite, the debugger, `--cc`, which compiles C for DOS with ddc, the program runner (`runner.cpp`, with LIB's stand-in in `lib-omf.c` and the system's terminal in `terminal-win32.cpp` or `terminal-posix.cpp`), and boot mode's headless runner (`boot.cpp`). |
+| `apps/dimg/` | dimg, the command line for `src/disk/`: the files, the sparse image file and the options. |
+| `dos/` | The 16-bit DOS C SDK: headers in `dos/include` and the C library `dos/lib/libc.c`. |
+| `examples/` | 16-bit DOS C programs compiled by ddc: `hello/` (`hello.c`), `shell/` (`dos.h` and `shell.c`), `xtree/` (a lightweight 8088 XTree file manager built as a small-model MZ `.EXE`) and `bench/` (`bench.c` and `roundtrip.c`). |
+| `tools/` | `make-font.ps1`, which regenerates the character generator in `src/emu/rom-font.cpp`, `ddc-fingerprint.ps1`, which pins what ddc makes of libdos's DOS programs, `generate_icon.py`, which regenerates dui's icons, and `test_mcp_session.py`, which tests dui's MCP tools headlessly. |
+| `docs/` | This document, [building.md](building.md), [tools.md](tools.md), [mcp.md](mcp.md) and [dos-programs.md](dos-programs.md). |
 
 ## Mapping, not emulating
 
@@ -170,7 +170,7 @@ gate does.
 
 ## CPU
 
-`src/cpu.cpp` is a switch-per-opcode interpreter over `machine_state::cpu`,
+`src/emu/cpu.cpp` is a switch-per-opcode interpreter over `machine_state::cpu`,
 derived from Andrew Jenner's reenigne 8086 core and extended with the 80186
 instructions late-80s games assume: `PUSHA`/`POPA`, `PUSH imm`, `IMUL imm`,
 `ENTER`/`LEAVE`, `INS`/`OUTS`, `BOUND`, and shifts by an immediate count (with
@@ -383,10 +383,10 @@ file or a pipe.
 
 ## The folder host
 
-`host/folder-host.cpp` is the `host_services` demu and dui use: one folder of
-the host's is the drive, and nothing outside it can be reached - a path that
+`src/host/folder-host.cpp` is the `host_services` demu and dui use: one folder
+of the host's is the drive, and nothing outside it can be reached - a path that
 would climb above the root is refused rather than clamped. It is standard C++;
-what the C++ library has no word for is behind `host/host-os.h`, in
+what the C++ library has no word for is behind `src/host/host-os.h`, in
 `host-win32.cpp` or `host-posix.cpp`: files opened as DOS without SHARE opens
 them, the attributes beyond the directory bit and local time. What DOS sees of
 the folder is what Windows shows a DOS program of one, and `test_folder_host`
@@ -461,7 +461,7 @@ overlay at a segment the caller owns, relocated by the factor it gives.
 
 ## Disk images
 
-`disk/` makes the disks a real DOS boots from, which is a different job from
+`src/disk/` makes the disks a real DOS boots from, which is a different job from
 the emulator's: there, a folder is the drive; here, the drive is FAT on
 sectors. It takes the boot code and the files' bytes and writes through a
 `disk_sink`, which is told the image's size first and then gets only the
@@ -510,5 +510,5 @@ keeps.
    caller and returns.
 3. State a program can observe lives in emulated memory, not in C++ fields.
 
-The directory boundaries `src/` sits inside, and the tests that are its
+The directory boundaries `src/emu/` sits inside, and the tests that are its
 contract, are in [AGENTS.md](../AGENTS.md).

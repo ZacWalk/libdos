@@ -1,29 +1,24 @@
 # Building and testing libdos
 
-Windows x64 and Linux x64, each from a checkout with the vendored
-[dd](https://github.com/ZacWalk/dd) driver or with CMake's presets. The
+Windows x64, Linux and macOS, each from a checkout with `dd.ps1` / `./dd`
+or with CMake's presets. The
 [README](../README.md#building-and-testing) has the everyday commands; this has
 the rest.
 
 ## Windows
 
-PowerShell 7.4 or later and Visual Studio's MSVC, CMake and Ninja. dd finds
-the toolchain itself, so no developer prompt is needed:
+Visual Studio's MSVC, CMake and Ninja. `dd.ps1` works in Windows PowerShell 5.1
+and PowerShell 7+ and finds the toolchain itself, so no developer prompt is needed:
 
 ```powershell
-.\dd.ps1 build                          # both configurations, or name debug or release
-.\dd.ps1 test --label libdos            # build both, then run the suites
-.\dd.ps1 test --label headless          # the same gate, no visible UI, console check counts
+.\dd.ps1 build                          # both configurations, or `debug` / `release`
+.\dd.ps1 test -L libdos                 # build both, then run the suites
+.\dd.ps1 test -L headless               # the same gate, no visible UI, console check counts
 .\dd.ps1 run                            # build Release, then wait for dui to exit
-.\dd.ps1 run cli '--' --info GAME.EXE   # run demu with its own arguments
-.\dd.ps1 bench                          # compile dos/bench/bench.c with ddc and run it in demu
+.\dd.ps1 bench                          # compile examples/bench/bench.c with ddc and run it in demu
 .\dd.ps1 bench --cpu 386                # the same, compiled for the 386
+.\dd.ps1 xtree                          # build exe/XTREE.EXE with ddc and start it in dui
 ```
-
-The `'--'` is quoted because PowerShell removes a bare `--` from a script's
-arguments, and dd then takes demu's options as its own. Without `--label`,
-`dd test` also opens dui's window for a moment as a smoke check.
-`.\dd.ps1 commands --json` lists the project's own commands.
 
 Or with CMake directly - `dd.ps1` only adds finding the toolchain:
 
@@ -40,9 +35,9 @@ sibling `../libdesktop` or `../ddc` checkout when there is one, as configuring
 says; `-DDD_SIBLINGS=OFF` builds the pins.
 
 The labelled gates print every emulator and UI check, passing ones too, and run
-`dui-agent`, libdesktop's smoke test of dui's agent session
-([its docs/agent.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md#tests)),
-which needs Python 3.9 or later. After a build the suites also run directly:
+`dui-agent` and `dui-mcp` ([docs/mcp.md](mcp.md),
+[libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md#tests)),
+which need Python 3.9 or later. After a build the suites also run directly:
 
 ```powershell
 .\exe\demu.exe --test                                 # non-zero on failure
@@ -50,25 +45,23 @@ which needs Python 3.9 or later. After a build the suites also run directly:
 ctest --preset debug -L headless -V --no-tests=error  # the gate again without rebuilding, or release
 ```
 
-## Linux
+## Linux and macOS
 
-GCC 13 or later, CMake 3.24 or later, Ninja, and PowerShell 7.4 or later for
-dd. dui also needs what libdesktop's Linux backend builds and links against -
-Pango, libcurl, libjpeg-turbo, libmtp, and the X11, Wayland and audio
+GCC 13 or later (Linux) or Xcode Command Line Tools (macOS), CMake 3.24 or later,
+and Ninja. dui on Linux also needs what libdesktop's Linux backend builds and links against -
+Pango, libcurl, libjpeg-turbo, and the X11, Wayland and audio
 development packages SDL3 builds against - which the
 [CI workflow](../.github/workflows/build.yml) installs on Ubuntu. From a checkout:
 
 ```sh
-pwsh ./dd.ps1 build                          # both configurations, or name debug or release
-pwsh ./dd.ps1 test --label libdos            # build both, then run the suites
-pwsh ./dd.ps1 run cli -- --info GAME.EXE     # run demu with its own arguments
-pwsh ./dd.ps1 bench                          # compile dos/bench/bench.c with ddc and run it in demu
+./dd build                          # both configurations, or `debug` / `release`
+./dd test -L libdos                 # build both, then run the suites
+./dd run                            # build Release, then wait for dui to exit
+./dd bench                          # compile examples/bench/bench.c with ddc and run it in demu
+./dd xtree                          # build exe/XTREE.EXE with ddc and start it in dui
 ```
 
-dd builds and tests dui with the rest, but its Linux targets are demu and
-dimg alone - it has no GUI target for Linux yet - so dui is started directly,
-`./exe/dui`, rather than with `dd run`. The CMake presets are
-`linux-debug` and `linux-release`:
+The CMake presets are `linux-debug` and `linux-release`:
 
 ```sh
 cmake --preset linux-release
@@ -85,9 +78,10 @@ offscreen video driver with no display or sound device, as ctest and
 ## dui's icon
 
 `python tools\generate_icon.py` regenerates the DOS-terminal icon in
-`app\res\dui.ico`, in nine desktop sizes, and the 128-pixel
-`app\res\app-icon.bmp` that is dui's window icon on Linux under X11 (Wayland
-takes a window's icon from a desktop launcher instead). Add `--check` to
-verify without writing, or `--output tmp\icon-128.png --size 128` to export
-another size. The generator uses Python 3.9+'s standard library and its
-vendored `tools\iconlib.py`; neither demu nor dimg gains a desktop dependency.
+`apps\dui\res\dui.ico` (nine desktop sizes), `apps\dui\res\app-icon.bmp`
+(128-pixel window icon on Linux under X11; Wayland takes a window's icon from a
+desktop launcher instead) and `apps\dui\res\app-icon.icns` (macOS). Add
+`--check` to verify without writing, or `--output tmp\icon-128.png --size 128`
+to export another size. The generator uses Python 3.9+'s standard library and
+its vendored `tools\iconlib.py`; neither demu nor dimg gains a desktop
+dependency.
