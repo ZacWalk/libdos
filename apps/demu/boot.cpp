@@ -10,6 +10,7 @@
 #include "folder-host.h"
 #include "machine.h"
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -229,9 +230,14 @@ namespace
 		return true;
 	}
 
-	// --key's names: the keys that are not characters.
+	// --key's names: the keys that are not characters, and Shift, Ctrl or Alt
+	// with a key, as an IBM PC's keyboard and BIOS give them.
 	bool named_key(const char* name, keystroke& key)
 	{
+		std::string lower(name);
+		for (char& ch : lower)
+			if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+
 		// clang-format off
 		static const struct
 		{
@@ -240,14 +246,54 @@ namespace
 		} names[] = {
 			{"enter", {0x1c, 0x0d}}, {"esc", {0x01, 0x1b}}, {"tab", {0x0f, 0x09}}, {"backspace", {0x0e, 0x08}},
 			{"up", {0x48, 0}}, {"down", {0x50, 0}}, {"left", {0x4b, 0}}, {"right", {0x4d, 0}},
-			{"f1", {0x3b, 0}}, {"f2", {0x3c, 0}}, {"f3", {0x3d, 0}}, {"f4", {0x3e, 0}}, {"f5", {0x3f, 0}},
-			{"f6", {0x40, 0}}, {"f7", {0x41, 0}}, {"f8", {0x42, 0}}, {"f9", {0x43, 0}}, {"f10", {0x44, 0}},
+			{"home", {0x47, 0}}, {"end", {0x4f, 0}}, {"pgup", {0x49, 0}}, {"pgdn", {0x51, 0}},
+			{"ins", {0x52, 0}}, {"del", {0x53, 0}}, {"shift+tab", {0x0f, 0}},
+			{"ctrl+left", {0x73, 0}}, {"ctrl+right", {0x74, 0}}, {"ctrl+home", {0x77, 0}},
+			{"ctrl+end", {0x75, 0}}, {"ctrl+pgup", {0x84, 0}}, {"ctrl+pgdn", {0x76, 0}},
 		};
 		// clang-format on
 		for (const auto& entry : names)
 		{
-			if (!same_text(entry.name, name)) continue;
+			if (lower != entry.name) continue;
 			key = entry.key;
+			return true;
+		}
+
+		// F1-F10, alone or with Shift, Ctrl or Alt: each set of ten has scancodes of its own.
+		static const struct
+		{
+			const char* prefix;
+			uint8_t first;
+		} function_keys[] = {{"f", 0x3b}, {"shift+f", 0x54}, {"ctrl+f", 0x5e}, {"alt+f", 0x68}};
+		for (const auto& set : function_keys)
+		{
+			if (!lower.starts_with(set.prefix)) continue;
+			const std::string number = lower.substr(strlen(set.prefix));
+			const bool digit = number.size() == 1 && number[0] >= '1' && number[0] <= '9';
+			if (!digit && number != "10") continue;
+			key = {uint8_t(set.first + (digit ? number[0] - '1' : 9)), 0};
+			return true;
+		}
+
+		// Ctrl with a letter types its control character - Ctrl+C is ^C - and Alt
+		// with a letter types only the key; Alt with a digit has codes of its own.
+		const char last = lower.empty() ? 0 : lower.back();
+		const bool letter = last >= 'a' && last <= 'z';
+		if (lower.size() == 6 && lower.starts_with("ctrl+") && letter)
+		{
+			keystroke_for(last, key);
+			key.ascii = uint8_t(last - 'a' + 1);
+			return true;
+		}
+		if (lower.size() == 5 && lower.starts_with("alt+") && letter)
+		{
+			keystroke_for(last, key);
+			key.ascii = 0;
+			return true;
+		}
+		if (lower.size() == 5 && lower.starts_with("alt+") && last >= '0' && last <= '9')
+		{
+			key = {uint8_t(last == '0' ? 0x81 : 0x78 + (last - '1')), 0};
 			return true;
 		}
 		return false;
@@ -283,6 +329,7 @@ void boot_usage()
 	       "                    default the partition table's, else 16 heads up to\n"
 	       "                    504 MB and 255 above, with 63 sectors\n"
 	       "  --no-lba          no INT 13h extensions (AH=41h-48h) on the hard disks\n"
+	       "  --mem <KB>        memory fitted, 32 to 640 KB (default 640)\n"
 	       "  --snapshot        keep what is written in memory; the images stay as they were\n"
 	       "  --cpu <model>     8086 (default: an IBM PC's 8088), 8086-strict, 186 or 386\n"
 	       "  --trace           report BIOS calls on stderr\n"
@@ -292,8 +339,11 @@ void boot_usage()
 	       "  --expect <text>   wait until the console writes <text>, after the last match\n"
 	       "  --type <text>     type <text> as it is\n"
 	       "  --line <text>     type <text> and press Enter\n"
-	       "  --key <name>      press enter, esc, tab, backspace, up, down, left, right\n"
-	       "                    or f1-f10\n"
+	       "  --key <name>      press enter, esc, tab, backspace, up, down, left, right,\n"
+	       "                    home, end, pgup, pgdn, ins, del, f1-f10 or shift+tab;\n"
+	       "                    shift+, ctrl+ or alt+ an f-key, ctrl+ or alt+ a letter\n"
+	       "                    (ctrl+c), alt+ a digit, or ctrl+ left, right, home, end,\n"
+	       "                    pgup or pgdn\n"
 	       "  --reboot          power off and on again, keeping the disks\n"
 	       "  --timeout <s>     emulated seconds the --expect steps after it wait (default 120)\n\n"
 	       "Exits 0 when every step has happened, 1 if an --expect timed out and 2 if\n"
@@ -308,6 +358,7 @@ int run_boot(int argc, char** argv)
 	uint32_t heads = 0;
 	uint32_t sectors_per_track = 0;
 	bool lba = true;
+	uint32_t memory_kb = 640;
 	bool snapshot = false;
 	bool trace = false;
 	bool screen = false;
@@ -348,6 +399,17 @@ int run_boot(int argc, char** argv)
 			}
 		}
 		else if (strcmp(arg, "--no-lba") == 0) lba = false;
+		else if (strcmp(arg, "--mem") == 0 && value)
+		{
+			const char* text = argv[++i];
+			const char* end = text + strlen(text);
+			const auto [next, error] = std::from_chars(text, end, memory_kb);
+			if (error != std::errc{} || next != end || memory_kb < 32 || memory_kb > 640)
+			{
+				fprintf(stderr, "--mem wants the KB of memory fitted, 32 to 640\n");
+				return 2;
+			}
+		}
 		else if (strcmp(arg, "--snapshot") == 0) snapshot = true;
 		else if (strcmp(arg, "--cpu") == 0 && value)
 		{
@@ -418,6 +480,7 @@ int run_boot(int argc, char** argv)
 	machine m;
 	m.set_host(&host);
 	m.set_cpu_model(model);
+	m.set_memory_kb(memory_kb);
 	m.set_render_enabled(false);
 	machine_state& s = m.state();
 	s.cpu_hz = ibm_pc_hz;

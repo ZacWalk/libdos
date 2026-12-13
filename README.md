@@ -36,7 +36,7 @@ times across and four down.*
 | Part | Coverage |
 |------|----------|
 | CPU | 8086 and 80186, and the 80386's two-byte opcodes in their 16-bit forms |
-| Memory | The 1 MiB real-mode space, with the MCB chain, PSP and environment block a program walks |
+| Memory | The 1 MiB real-mode address space, with DOS's MCB chain, PSP and environment block in program mode; 32 to 640 KB of conventional RAM in boot mode |
 | VGA, EGA, CGA | Text modes, CGA 04h-06h, EGA 0Dh-10h and VGA 11h-13h, with the graphics controller, the DAC and the palette |
 | Timer, interrupts, keyboard | The 8253, two 8259s and the 8042, with the BIOS keyboard buffer |
 | Sound | AdLib (OPL2) and the PC speaker |
@@ -63,6 +63,8 @@ dimg -o dos.img -b <bindir>                      # make a floppy that boots the 
 
 Each [release](https://github.com/ZacWalk/libdos/releases) has the three for
 Windows x64 in a zip with its SHA-256, which dos4z's build downloads.
+Boot scripts can set RAM with `--mem` (default 640 KB) and send named keys
+and combinations such as `--key Home`, `--key Shift+F1` or `--key Ctrl+C`.
 [docs/tools.md](docs/tools.md) covers each in full.
 
 ## Using it

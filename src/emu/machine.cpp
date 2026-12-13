@@ -309,6 +309,7 @@ void machine_reset(machine_state& s)
 	s.model = model;
 	s.trace = trace;
 	s.boot_mode = boot_mode;
+	s.ram_end = boot_mode ? uint32_t(s.boot_memory_kb) * 1024 : 0xa0000;
 	s.shell = shell_state();
 
 	// A far jump to itself at the reset vector, so a program that jumps to
@@ -465,6 +466,13 @@ bool machine::power_on(uint8_t drive)
 	s.bios.boot_drive = drive;
 	machine_reset(s);
 	return bios_bootstrap(s);
+}
+
+bool machine::set_memory_kb(uint32_t kb)
+{
+	if (kb < 32 || kb > 640) return false;
+	state_->boot_memory_kb = uint16_t(kb);
+	return true;
 }
 
 bool machine::run_program(const char* name, const char* command_line)

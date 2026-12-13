@@ -3262,6 +3262,13 @@ namespace
 			check(s.cpu.cx() == 0x133f && s.cpu.dx() == 0x0f01 && !s.cpu.cf(),
 			      "AH=08h gives the last cylinder, sector, head and the number of disks");
 
+			// cli / mov ah,00h / mov dl,80h / int 13h / hlt
+			const uint8_t interrupts_off[] = {0xfa, 0xb4, 0x00, 0xb2, 0x80, 0xcd, 0x13, 0xf4};
+			load_code(m, interrupts_off, sizeof(interrupts_off));
+			s.pic.master.irr = 0;
+			step(m, 9);
+			check(s.cpu.if_() && !s.cpu.cf(), "INT 13h returns with interrupts on, called with them off");
+
 			// mov si,0100h / mov ah,42h / mov dl,80h / int 13h / hlt, with a
 			// packet asking for 128 sectors and then for none: EDD's limit is 127.
 			const uint8_t read_packet[] = {0xbe, 0x00, 0x01, 0xb4, 0x42, 0xb2, 0x80, 0xcd, 0x13, 0xf4};
@@ -3294,6 +3301,26 @@ namespace
 			m.power_on(0x80);
 			run(m, host, 4);
 			check(host.video == std::string("BCU\0", 4), "with the LBA calls switched off, AH=41h and AH=42h fail");
+		}
+		{
+			ram_host host;
+			ram_drive disk(20 * 16 * 63);
+			make_disk(disk);
+			machine m;
+			m.set_host(&host);
+			check(!m.set_memory_kb(16) && !m.set_memory_kb(704) && m.set_memory_kb(256),
+			      "a booted machine has 32 KB to 640 KB of memory");
+			m.attach_disk(0x80, &disk, {20, 16, 63}, true);
+			m.power_on(0x80);
+			machine_state& s = m.state();
+			// mov ax,4000h / mov ds,ax / mov byte [0],55h / mov bl,[0] / int 12h / hlt
+			const uint8_t probe[] = {0xb8, 0x00, 0x40, 0x8e, 0xd8, 0xc6, 0x06, 0x00, 0x00,
+			                         0x55, 0x8a, 0x1e, 0x00, 0x00, 0xcd, 0x12, 0xf4};
+			load_code(m, probe, sizeof(probe));
+			s.pic.master.irr = 0;
+			step(m, 10);
+			check(s.cpu.ax() == 256 && read16(s, bda_segment, 0x13) == 256 && s.cpu.bl() == 0xff,
+			      "with 256 KB fitted INT 12h says so and nothing answers above it");
 		}
 		{
 			ram_host host;
