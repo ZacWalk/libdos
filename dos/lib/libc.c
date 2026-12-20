@@ -11,6 +11,7 @@
 #ifndef __LIBDOS_LIBC_C__
 #define __LIBDOS_LIBC_C__
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -235,25 +236,14 @@ static void __emit_text(const char* s)
 	}
 }
 
-// One routine prints every integer: the caller widens to 32 bits and says
-// whether the value was signed and what base to use. %X asks for capitals.
+// One routine prints every integer: the caller widens it to 32 bits without a
+// sign and says what base to use. %X asks for capitals.
 static int __hex_letter = 'a';
 
-static void __emit_number(long value, int base, int is_signed)
+static void __emit_number(unsigned long v, int base)
 {
 	char digits[12];
-	unsigned long v;
 	int at = 0;
-
-	if (is_signed && value < 0)
-	{
-		__emit('-');
-		v = (unsigned long)(-value);
-	}
-	else
-	{
-		v = (unsigned long)value;
-	}
 
 	if (v == 0)
 	{
@@ -272,6 +262,18 @@ static void __emit_number(long value, int base, int is_signed)
 		at--;
 		__emit(digits[at]);
 	}
+}
+
+// The magnitude is taken in unsigned arithmetic, so LONG_MIN has one.
+static void __emit_signed(long value)
+{
+	if (value < 0)
+	{
+		__emit('-');
+		__emit_number(0UL - (unsigned long)value, 10);
+		return;
+	}
+	__emit_number((unsigned long)value, 10);
 }
 
 static int __format(const char* format, va_list ap)
@@ -306,19 +308,19 @@ static int __format(const char* format, va_list ap)
 
 		if (format[i] == 'd' || format[i] == 'i')
 		{
-			if (is_long) __emit_number(va_arg(ap, long), 10, 1);
-			else __emit_number((long)va_arg(ap, int), 10, 1);
+			if (is_long) __emit_signed(va_arg(ap, long));
+			else __emit_signed((long)va_arg(ap, int));
 		}
 		else if (format[i] == 'u')
 		{
-			if (is_long) __emit_number(va_arg(ap, long), 10, 0);
-			else __emit_number((long)(unsigned int)va_arg(ap, int), 10, 0);
+			if (is_long) __emit_number(va_arg(ap, unsigned long), 10);
+			else __emit_number((unsigned long)va_arg(ap, unsigned int), 10);
 		}
 		else if (format[i] == 'x' || format[i] == 'X')
 		{
 			__hex_letter = format[i] == 'X' ? 'A' : 'a';
-			if (is_long) __emit_number(va_arg(ap, long), 16, 0);
-			else __emit_number((long)(unsigned int)va_arg(ap, int), 16, 0);
+			if (is_long) __emit_number(va_arg(ap, unsigned long), 16);
+			else __emit_number((unsigned long)va_arg(ap, unsigned int), 16);
 		}
 		else if (format[i] == 'c')
 		{
@@ -346,27 +348,36 @@ static int __format(const char* format, va_list ap)
 int printf(const char* format, ...)
 {
 	va_list ap;
+	int written;
 	va_start(ap, format);
 	__into = (char*)0;
-	return __format(format, ap);
+	written = __format(format, ap);
+	va_end(ap);
+	return written;
 }
 
 int sprintf(char* into, const char* format, ...)
 {
 	va_list ap;
+	int written;
 	va_start(ap, format);
 	__into = into;
 	__room = 0x7fff;
-	return __format(format, ap);
+	written = __format(format, ap);
+	va_end(ap);
+	return written;
 }
 
 int snprintf(char* into, size_t limit, const char* format, ...)
 {
 	va_list ap;
+	int written;
 	va_start(ap, format);
 	__into = into;
 	__room = limit;
-	return __format(format, ap);
+	written = __format(format, ap);
+	va_end(ap);
+	return written;
 }
 
 // ---------------------------------------------------------------- files
@@ -406,24 +417,24 @@ int fclose(FILE* file)
 	return 0;
 }
 
+// DOS takes the byte count in CX. Refuse an unrepresentable product before
+// issuing a DOS call, so it cannot turn into a shorter transfer.
 size_t fread(void* into, size_t size, size_t count, FILE* file)
 {
-	size_t total = size * count;
 	int read;
-	if (file == (FILE*)0 || total == 0) return 0;
-	read = __int21(0x3f00, (int)file - 1, (int)total, (int)into);
+	if (file == (FILE*)0 || size == 0 || count == 0 || count > (size_t)-1 / size) return 0;
+	read = __int21(0x3f00, (int)file - 1, (int)(size * count), (int)into);
 	if (__cf != 0) return 0;
-	return size == 0 ? 0 : (size_t)read / size;
+	return (size_t)read / size;
 }
 
 size_t fwrite(const void* from, size_t size, size_t count, FILE* file)
 {
-	size_t total = size * count;
 	int wrote;
-	if (file == (FILE*)0 || total == 0) return 0;
-	wrote = __int21(0x4000, (int)file - 1, (int)total, (int)from);
+	if (file == (FILE*)0 || size == 0 || count == 0 || count > (size_t)-1 / size) return 0;
+	wrote = __int21(0x4000, (int)file - 1, (int)(size * count), (int)from);
 	if (__cf != 0) return 0;
-	return size == 0 ? 0 : (size_t)wrote / size;
+	return (size_t)wrote / size;
 }
 
 int fseek(FILE* file, long offset, int whence)
@@ -497,10 +508,13 @@ void abort(void)
 
 int abs(int v)
 {
+	if (v == INT_MIN) return v;
 	return v < 0 ? -v : v;
 }
+
 long labs(long v)
 {
+	if (v == LONG_MIN) return v;
 	return v < 0 ? -v : v;
 }
 
@@ -509,9 +523,11 @@ int atoi(const char* s)
 	return (int)atol(s);
 }
 
+// The digits gather in unsigned arithmetic, where wrapping is defined, so
+// "-2147483648" is read without overflowing on the way to LONG_MIN.
 long atol(const char* s)
 {
-	long value = 0;
+	unsigned long value = 0;
 	int negative = 0;
 	size_t i = 0;
 	while (s[i] == ' ' || s[i] == '\t') i++;
@@ -523,23 +539,25 @@ long atol(const char* s)
 	else if (s[i] == '+') i++;
 	while (s[i] >= '0' && s[i] <= '9')
 	{
-		value = value * 10 + (s[i] - '0');
+		value = value * 10 + (unsigned long)(s[i] - '0');
 		i++;
 	}
-	return negative ? -value : value;
+	return negative ? (long)(0UL - value) : (long)value;
 }
 
-static long __seed = 1;
+// The C standard's example generator, in unsigned arithmetic so the multiply
+// wraps rather than overflowing.
+static unsigned long __seed = 1;
 
 int rand(void)
 {
-	__seed = __seed * 1103515245 + 12345;
+	__seed = __seed * 1103515245UL + 12345UL;
 	return (int)((__seed >> 16) & 0x7fff);
 }
 
 void srand(unsigned int seed)
 {
-	__seed = (long)(unsigned long)seed;
+	__seed = seed;
 }
 
 char* getenv(const char* name)

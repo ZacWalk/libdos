@@ -14,9 +14,11 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
-  run           Build Release and launch dui
+  asan          Build Debug with AddressSanitizer and run CTest
+  run           Build Release and launch dui (CPU default; -gpu or -cpu)
   bench         Build Release, compile and benchmark a DOS C program via demu
-  xtree         Build Release, compile examples/xtree/ and launch in dui
+  xtree         Build Release, compile examples/xtree/ with demu and launch it in dui
+  vs            Open this folder in Visual Studio
   clean         Remove Windows build directories
   fmt           Run clang-format on repo sources
   env           Import the MSVC compiler environment into this shell
@@ -63,7 +65,8 @@ if ($cmd -eq 'env') {
 }
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
-    & $Exe @Arguments
+    if ($Arguments -like '-tool:*') { & $Exe @Arguments | Write-Output }
+    else { & $Exe @Arguments }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -78,16 +81,36 @@ function Test-Config([string]$BuildPreset, [string]$TestPreset, [string[]]$Extra
     Invoke-Checked ctest (@('--preset', $TestPreset) + $Extra)
 }
 
+# dui, which a release build makes: exe\dui.exe.
+function Invoke-Dui([string[]]$Arguments) {
+    $dui = Join-Path $PSScriptRoot 'exe\dui.exe'
+    if (-not (Test-Path -LiteralPath $dui)) {
+        [Console]::Error.WriteLine('exe\dui.exe is not built: .\dd.ps1 release builds it.')
+        exit 1
+    }
+    Invoke-Checked $dui $Arguments
+}
+
 Push-Location $PSScriptRoot
 try {
     switch ($cmd) {
+        'vs'           {
+            if ($rest.Count -gt 0) { throw 'vs does not accept arguments.' }
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio installer (vswhere.exe) not found.' }
+            $devenv = & $vswhere -latest -find 'Common7\IDE\devenv.exe'
+            if ($LASTEXITCODE -ne 0) { throw "vswhere failed with exit code $LASTEXITCODE." }
+            if (-not $devenv) { throw 'Visual Studio IDE not found. Build Tools alone cannot open a folder.' }
+            Start-Process -FilePath $devenv -ArgumentList ('"{0}"' -f $PSScriptRoot) -WorkingDirectory $PSScriptRoot
+        }
         'build'        { Build-Config 'debug' $rest; Build-Config 'release' $rest }
         'debug'        { Build-Config 'debug' $rest }
         'release'      { Build-Config 'release' $rest }
         'test'         { Test-Config 'debug' 'debug' $rest; Test-Config 'release' 'release' $rest }
         'test-debug'   { Test-Config 'debug' 'debug' $rest }
         'test-release' { Test-Config 'release' 'release' $rest }
-        'run'          { Build-Config 'release' @(); Invoke-Checked (Join-Path $PSScriptRoot 'exe\dui.exe') $rest }
+        'asan'         { Test-Config 'asan' 'asan' $rest }
+        'run'          { Build-Config 'release' @(); Invoke-Dui $rest }
         'bench'        {
             Build-Config 'release' @()
             $src = 'examples\bench\bench.c'
@@ -102,14 +125,18 @@ try {
             if ($rest.Count -gt 0 -and -not $rest[0].StartsWith('-')) { $dir = $rest[0]; $extra = @($rest | Select-Object -Skip 1) }
             $xtreeSrcs = @('examples\xtree\xtree.c', 'examples\xtree\dosio.c', 'examples\xtree\tree.c', 'examples\xtree\screen.c', 'examples\xtree\ops.c')
             Invoke-Checked (Join-Path $PSScriptRoot 'exe\demu.exe') (@('--cc') + $xtreeSrcs + @('--stack', '3072') + $extra + @('-o', 'exe\XTREE.EXE'))
-            Invoke-Checked (Join-Path $PSScriptRoot 'exe\dui.exe') @('-r', $dir, 'exe\XTREE.EXE')
+            Invoke-Dui @('-r', $dir, 'exe\XTREE.EXE')
         }
         'clean'        { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build\debug, build\release }
         'fmt'          {
             $cf = Get-Command clang-format -ErrorAction SilentlyContinue
             if (-not $cf) { throw 'clang-format not found on PATH.' }
-            $files = Get-ChildItem include, src, tests -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension -in @('.h', '.hpp', '.c', '.cpp', '.mm') } |
+            $files = Get-ChildItem include, src, tests, apps\demu, apps\dimg, apps\dui -Recurse -File |
+                Where-Object {
+                    $_.Extension -in @('.h', '.c') -and
+                    $_.Name -notin @('dd.h', 'dd_test.h', 'rom-font.c') -and
+                    $_.FullName -notlike '*\tests\dos\*'
+                } |
                 Select-Object -ExpandProperty FullName
             if ($files) { Invoke-Checked $cf.Source (@('-i') + $files) }
         }

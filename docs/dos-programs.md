@@ -1,16 +1,9 @@
 # Building DOS programs
 
-demu compiles C into a DOS `.COM` or small-model MZ `.EXE` with
-[ddc](https://github.com/ZacWalk/ddc),
-an optimising C compiler it embeds as a library. ddc's
-[docs/dos.md](https://github.com/ZacWalk/ddc/blob/main/docs/dos.md) is the
-authority on the language and the target: what ddc accepts and refuses for DOS,
-the data model, the calling convention, the runtime, and where it differs from
-other compilers for DOS. This document covers what libdos adds: demu's
-commands, the headers and C library DOS programs build against, and how demu
-calls ddc. The DOS side of libdos - the shell, test programs - is written in C
-this way, and running what ddc compiles exercises the CPU, the loader and the
-DOS layer against each other.
+demu compiles C into a DOS `.COM` or small-model MZ `.EXE` with ddc, which it links as a library. ddc's
+[DOS target](../../ddc/docs/dos.md) is the authority on the language and the target: the program's layout and startup,
+the data model, the calling convention, the builtins and the runtime, and what ddc refuses. This document has what
+libdos adds: demu's two commands, the headers and C library in `dos/`, the example programs, and how they are checked.
 
 ## Compiling
 
@@ -22,136 +15,124 @@ DOS layer against each other.
 .\exe\demu.exe --ccbench .\examples\bench\bench.c       # compile, run, and report the work
 ```
 
-`demu --cc` compiles each C source as a translation unit and links them into
-one program, named after the first source with `.COM` (or `.EXE` with
-`--format exe`) unless `-o` names it:
+`demu --cc` compiles each source as a translation unit and links them into one program, named after the first source
+with `.COM`, or `.EXE` under `--format exe`, unless `-o` names it. It takes these of ddc's
+[options](../../ddc/docs/dos.md), with a space rather than `=` before a long option's value, and refuses any other:
 
 | Option | |
-|---|---|
-| `-o <file>` | Where the program goes; a `.exe` name selects the small-model MZ format unless `--format` says otherwise |
-| `-I <dir>` | A directory to look in for an `#include` |
-| `-D name[=value]` | Defines a macro |
-| `-O<n>` | 0 to 3; 2 unless given |
-| `--cpu <n>` | `8086`, the default, or `386`: still 16-bit real-mode code, using what a 386 has as well |
-| `--format <fmt>` | `com` (default, tiny model) or `exe` (small-model MZ `.EXE` with separate 64 KiB code and data segments) |
-| `--stack <bytes>` | The stack above the program, 256 to 61440; 2048 unless given |
+| --- | --- |
+| `-o <file>` | The program's name; one ending `.exe` selects `--format exe` unless `--format` is given |
+| `-I <dir>` | A directory to look in for an `#include`; `-I<dir>` too |
+| `-D <name>[=<value>]` | A macro defined in every source; `-D<name>` too |
+| `-O0` to `-O3` | How far ddc optimises; `-O2` unless given |
+| `--cpu 8086`, `--cpu 386` | The processor the code is for; the 8086 unless given |
+| `--format com`, `--format exe` | A `.COM`, unless given, or an MZ `.EXE` |
+| `--stack <bytes>` | The program's stack, from 256 to 61440 bytes |
 | `--map` | Each function kept, with its address and size, largest first |
 
-What ddc has to say - errors and warnings, each as `file(line,column):
-severity: message` with the line it is about - goes to standard error, and an
-error makes demu exit 1. `demu --ccbench` takes the same options but `-o` and
-`--map`, runs the program from memory with an empty folder of its own as drive
-C:, removed afterwards, and reports its size, its exit code and the
-instructions and cycles it took: the cost to the guest, which the host-side
-`--bench` cannot see. `.\dd.ps1 bench` runs it on `examples/bench/bench.c`
-([building.md](building.md)).
+It prints the program's size - `<first source>: <n> bytes (<c> code, <d> data), <z> zeroed above` - and
+`Wrote <file>`, after the map when there is one. ddc's diagnostics go to standard error. A program with errors is not
+written, and demu exits 1, as it does for an option it does not know.
 
-## A program
-
-By default a program is the tiny model (`.COM`): code, data and stack share one
-64 KiB segment, loaded at 100h. With `--format exe` (or `-o PROG.EXE`) it is the
-small model (MZ `.EXE`): code has its own 64 KiB segment (`CS`) and data,
-zeroed storage and stack share a separate 64 KiB segment (`DS = SS = ES`), for
-128 KiB total with 16-bit near pointers. In both formats the startup shrinks
-the program's memory block with INT 21h AH=4Ah, so that a program it starts or
-an AH=48h allocation has somewhere to load, clears zeroed storage (which takes
-no room in the file), calls `main` and exits with what it returned.
-
-The runtime is a handful of builtins rather than a library. Every DOS
-translation unit has them declared, a program may declare them again, as
-libdos's do, and one the program never reaches is left out of it:
-
-| Builtin | What it does |
-|---|---|
-| `__int21(ax, bx, cx, dx)`, `__int21si(ax, bx, cx, dx, si)`, `__int21di(ax, bx, cx, dx, di)` | INT 21h, returning AX; `__cf`, `__bx`, `__cx` and `__dx` then hold the carry and what DOS left in the registers |
-| `__int10(ax, bx, cx, dx)` | INT 10h |
-| `__int13(ax, bx, cx, dx)`, `__int13si(ax, bx, cx, dx, si)` | INT 13h |
-| `__int16(ax, bx, cx, dx)` | INT 16h (BIOS keyboard), also setting `__zf` |
-| `__seg()`, `__psp()` | The program's data segment (`DS`) and its PSP segment |
-| `__far_copy(dst_seg, dst_off, src_seg, src_off, count)` | Copies `count` bytes between arbitrary `seg:off` addresses (for video RAM, PSP, BDA, or DOS-allocated blocks) |
-| `__inb(port)`, `__outb(port, value)` | Reads or writes one byte on an x86 I/O port |
-| `__args(last)` | The address of the arguments after the parameter `last`, which `<stdarg.h>` is built on |
-
-The INT builtins put SI, DI, DS and ES back, so a variable kept in SI or DI
-survives a BIOS or DOS call that changes them.
+`demu --ccbench` takes the same options but `-o` and `--map`, and prints the program's size as `--cc` does. Then it
+runs the program from memory as `C:\CCBENCH.COM`, or `.EXE`, with nothing drawn, on a drive C: that is an empty folder
+of its own in the system's temporary folder, removed afterwards. It gives the program 36000 frames, ten emulated
+minutes, to end, and exits 1 if it has not; otherwise it prints the exit code, the instructions and cycles the program
+took, the host's time to emulate them, and the first problem the machine reported, if any.
+`.\dd.ps1 bench` builds the release and runs it on `examples/bench/bench.c`, or on the source named after it, with the
+options that follow.
 
 ## Headers and the C library
 
-ddc supplies no headers. `dos/include` holds the ones a DOS program includes,
-declarations only: `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdarg.h>`,
-`<stddef.h>`, `<stdint.h>`, `<stdbool.h>`, `<limits.h>`, `<ctype.h>`,
-`<time.h>`, `<signal.h>`, `<unistd.h>`, `<endian.h>`, and the DOS ones,
-`<conio.h>`, `<dos.h>` and `<i86.h>`.
+ddc supplies no headers. `dos/include` holds the standard ones a DOS program includes and three of DOS's own,
+`<conio.h>`, `<dos.h>` and `<i86.h>`; `dos/lib/libc.c` defines what `<stdio.h>`, `<stdlib.h>` and `<string.h>`
+declare. `libc.c` is a translation unit of its own, compiled with the program's sources as in the example above, or a
+program that is one source includes it once (`#include <libc.c>`, with `dos\lib` among its `-I` directories). It is
+small on purpose:
 
-`dos/lib/libc.c` defines the memory and string functions, `putchar`, `puts`,
-`printf`, `sprintf`, `snprintf`, `fopen`, `fclose`, `fread`, `fwrite`, `fseek`,
-`ftell`, `malloc`, `calloc`, `free`, `exit`, `abort`, `atoi`, `atol`, `abs`,
-`labs`, `rand`, `srand` and `getenv`. It is a translation unit of its own,
-compiled with the program's sources, as in the example above, or a program
-that is one source includes it once (`#include <libc.c>`, with
-`-I dos\include -I dos\lib`). In it, `malloc` is a bump allocator over a static
-block of `HEAP_SIZE` bytes (4096 unless defined; `-D` defines it for every
-source) and `free` does nothing; `getenv` always fails; `printf` handles
-`%d %i %u %x %X %c %s %%` and `l`, and skips flags, width and precision; and
-`fopen` in append mode moves to the end once, when the file is opened, not
-before every write. What the other headers declare - `<ctype.h>`, `<conio.h>`,
-`<dos.h>`, `<i86.h>`, `<time.h>`, `<unistd.h>`, `<signal.h>` - has no
-definition.
+- `malloc` takes from a static block of `HEAP_SIZE` bytes, 4096 unless `-D` defines it, and `free` does nothing.
+- `printf` handles `%d %i %u %x %X %c %s %%`, with `l`, and skips flags, width and precision.
+- `fopen` in append mode moves to the end once, when the file is opened, not before every write.
+- `fread` and `fwrite` return zero without transferring anything when the byte count does not fit in DOS's 16-bit
+  count. `abs` and `labs` return the input unchanged when its positive magnitude cannot be represented.
+- `getenv` always returns a null pointer, and `abort` exits with 3.
 
-`examples/shell/` and `examples/hello/` build without either: `dos.h` in
-`examples/shell/` is the small DOS interface they use instead - console,
-strings, files, directories and `EXEC` - for `shell.c`, a DOS command
-interpreter following COMMAND.COM's command set, and `hello.c`
-([tools.md](tools.md#building-dos-programs)).
+The functions the other headers declare - in `<ctype.h>`, `<conio.h>`, `<dos.h>`, `<i86.h>`, `<time.h>`, `<unistd.h>`
+and `<signal.h>` - have no definition in libdos: a program that calls one defines it, or ddc reports the name undefined
+([linking](../../ddc/docs/dos.md#linking)). `tests/dos/clib.c` is built against the headers and `libc.c` both ways,
+for the 8086 and the 386, and the tests check what it prints; the other programs in `tests/dos/` and `examples/` reach
+DOS through ddc's [builtins](../../ddc/docs/dos.md#builtins-and-the-runtime).
 
-`examples/xtree/` is a lightweight 8088 XTree file manager built across five C
-translation units without `libc.c`, targeting real IBM PC 5150 hardware (MDA,
-CGA with snow-safe writes, and EGA/VGA) as a small-model MZ `.EXE`:
+## The example programs
+
+`examples/hello/hello.c` and `examples/shell/shell.c` use no C library: `examples/shell/dos.h` is the small DOS
+interface they share - the console, strings, files, directories and EXEC - compiled into each. `shell.c` is a DOS
+command interpreter ([tools.md](tools.md#building-dos-programs)).
+
+`examples/bench/bench.c` is the yardstick for the code ddc makes: the shapes a game's inner loops are made of, with a
+checksum it prints and returns as its exit code, so that a change that breaks something shows as a wrong answer rather
+than a faster one. `examples/bench/roundtrip.c` takes a file through INT 21h: made, written, read back and deleted.
+
+`examples/xtree/` is an XTree file manager for the IBM PC 5150 - an 8088 with an MDA, CGA, EGA or VGA, under DOS 2.0 or
+later - in five translation units with no C library, built as a small-model `.EXE`. On a CGA it writes the screen
+during the vertical retrace, so that the picture does not snow.
 
 ```powershell
-.\dd.ps1 xtree                    # build exe/XTREE.EXE and start it in dui
-.\dd.ps1 xtree C:\DOS             # mount C:\DOS as drive C:
-.\exe\demu.exe --cc .\examples\xtree\xtree.c .\examples\xtree\dosio.c .\examples\xtree\tree.c .\examples\xtree\screen.c .\examples\xtree\ops.c --stack 3072 -o XTREE.EXE
+.\dd.ps1 xtree                    # build exe\XTREE.EXE and start it in dui
+.\dd.ps1 xtree C:\DOS             # with C:\DOS as drive C:
+cd .\examples\xtree
+..\..\exe\demu.exe --cc xtree.c dosio.c tree.c screen.c ops.c --stack 3072 -o XTREE.EXE
 ```
+
+`.\dd.ps1 xtree` builds the release, compiles XTree into `exe\XTREE.EXE` with a 3072-byte stack and any options after
+the folder, and runs it in dui with that folder, the current one unless named, as drive C:.
 
 ## How demu calls ddc
 
-demu links ddc's library, the CMake target `ddc::core` declared by
-[include/ddc.h](https://github.com/ZacWalk/ddc/blob/main/include/ddc.h), and
-compiles in its own process: `ddc_dos_options_init`, then `ddc_dos_compile`
-with the sources and a `DdcSources`, and `ddc_dos_result_free`. ddc opens no
-file and starts no process. Every file it wants - a source, or a place an
-`#include` may be - it asks the `DdcSources` for, and demu's reads it from the
-disk, finding a name written DOS's way, with either slash and, on Linux,
-whatever the case of each name. The image, the functions kept and the
-diagnostics, as text and as JSON with each one's code, come back in the
-result. The suite compiles from memory instead: its `DdcSources` hands ddc the
-one source it holds as a string.
-
-`cmake/dd-dependencies.json` pins ddc, and `CMakeLists.txt` fetches it only for
-demu - or builds a sibling `../ddc` checkout instead
-([building.md](building.md)).
+`apps/demu/cc_ddc.c` is the one file of demu that calls ddc, through its library `ddc::core`
+([the library](../../ddc/docs/dos.md#the-library)), in demu's own process. It hands ddc the sources, include
+directories and defines as `dd_string`s, demu's allocator, and a loader that reads each file ddc asks for from the
+host's disk: a name written DOS's way is found with either slash and, where names have case, whatever the case of each
+part. ddc's diagnostics go to standard error, the map and the program are taken from its result, and the result goes
+back to ddc to be freed.
 
 ## Checking it
 
-The demu suite compiles its programs with ddc for the 8086 and for the 386,
-runs the 8086's build on the strict 8086 model, which stops at anything an 8088
-does not have, and the 386's on the 386, and checks what each prints and
-returns. It also checks that ddc refuses, with the code that says why, what it
-cannot compile for DOS: floating point at run time, a structure passed or
-returned by value, a program that does not fit its 64 KiB, a function nothing
-defines, `__args` of anything but a parameter, and alignment past a word.
+At build time ddc's own executable, not demu, compiles the programs in `tests/dos/`, and `examples/xtree/`, into the
+build's `dos-programs/` folder, which the suites are given with `--data` ([the suites](building.md#the-suites)). The
+`programs` suite runs those built for both processors - for the 8086 on the strict 8086, which stops at anything an
+8088 does not have, and for the 386 on the 386 - checking what each prints and returns, with `calls` at -O0, -O2 and
+-O3 and `small` as an `.EXE`. Programs built for the 8086 alone check the rest: handles, COMMAND.COM /C, the console's
+screen, a child's environment, redirected input and directory searches in the `dos` suite, and INT 13h in the `boot`
+suite. The `xtree` suite drives XTree through a session against a real folder on the strict 8086, and starts it on a
+monochrome adapter with a folder named on its command line.
 
-`examples/bench/bench.c` is the yardstick for the code ddc generates: the shapes
-a game's inner loops are made of, with a checksum in the exit code.
-`examples/bench/roundtrip.c` takes a file through the DOS layer and back.
-`tools/ddc-fingerprint.ps1` records the size and hash of what ddc makes of
-these, of the shell, of `hello.c` and of `xtree`, and what the benchmark costs
-to run, in `tools/ddc-fingerprint.txt`, the same on Windows and on Linux. A difference - a
-new ddc pin, a sibling checkout's edits, a change to a program or a header - is
-looked at and recorded again on purpose:
+The `demu-cli` test checks demu's side: that `--cc` writes a `.COM`, and an MZ `.EXE` for a `.exe` name; that `--map`
+leaves out a function nothing reaches; that a program ddc refuses names its file and line and is not written; and that
+`--ccbench` refuses `--map` and runs `bench.c` to its end. What ddc refuses for DOS, and why, is ddc's to test.
+
+`tools/ddc-fingerprint.ps1` keeps watch on what ddc makes of libdos's programs. It compiles `bench.c` - for the 8086,
+for the 386 and at -O0 - `roundtrip.c`, the shell, `hello.c` and XTree with demu, and records each program's size and
+the first 16 hex digits of its SHA-256, and the line `--ccbench` gives for `bench.c`'s exit code, instructions and
+cycles, in `tools/ddc-fingerprint.txt`. Without `-Save` it compares, and prints `Unchanged.` and exits 0, or `CHANGED:`
+and the difference and exits 1. A difference - a new ddc pin, a sibling checkout's edits, a change to one of the
+programs or a header it includes - is not a failure, but it is looked at and recorded again on purpose:
 
 ```powershell
-.\tools\ddc-fingerprint.ps1 -Release         # compare with the record
-.\tools\ddc-fingerprint.ps1 -Release -Save   # record what ddc makes now
+.\tools\ddc-fingerprint.ps1 -Release         # compare with the record, using exe\demu rather than demu-d
+.\tools\ddc-fingerprint.ps1 -Release -Save   # record what ddc makes afresh
 ```
+
+## Where this lives
+
+| Subject | Code |
+| --- | --- |
+| `--cc` and `--ccbench` | `apps/demu/cc.c`: `parse_request`, `compile_command`, `bench_program` |
+| The call into ddc and the loader | `apps/demu/cc_ddc.c`: `demu_cc_compile`, `find_file`, `print_map` |
+| The headers and the C library | `dos/include/`, `dos/lib/libc.c` |
+| The example programs | `examples/hello/`, `examples/shell/`, `examples/bench/`, `examples/xtree/` |
+| The programs the tests run | `tests/dos/`, `libdos_dos_program` in `CMakeLists.txt` |
+| Running them | `tests/program_tests.c`, `tests/dos_tests.c`, `tests/boot_tests.c`, `tests/xtree_tests.c` |
+| demu's own checks | `cmake/demu-test.cmake` |
+| The fingerprint | `tools/ddc-fingerprint.ps1`, `tools/ddc-fingerprint.txt` |
+| The wrappers' `bench` and `xtree` | `dd.ps1`, `dd` |

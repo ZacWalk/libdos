@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DOS_SOUND_H
+#define DOS_SOUND_H
 
 // libdos by Zac Walker
 //
@@ -8,74 +9,99 @@
 // whole frame and only then collect its audio without losing sub-frame note
 // changes.
 
-#include <cstdint>
+#include "dos-base.h"
+#include "libdos/machine.h"
 
-struct machine_state;
+#include <stdbool.h>
+#include <stdint.h>
 
-constexpr int sound_sample_rate = 44100;
-constexpr int opl_channels = 9;
-constexpr int opl_operators = 18;
-
-struct opl_operator
+#ifdef __cplusplus
+extern "C"
 {
-	double phase = 0;
-	double envelope = 96.0; // attenuation in dB, 96 = silent
-	int state = 0;          // 0 off, 1 attack, 2 decay, 3 sustain, 4 release
-	double output = 0;
-	double previous = 0; // for feedback averaging
-	bool key_on = false;
+#endif
+
+enum
+{
+	DOS_SOUND_SAMPLE_RATE = DOS_SAMPLE_RATE,
+	DOS_OPL_CHANNELS = 9,
+	DOS_OPL_OPERATORS = 18,
+	DOS_SOUND_QUEUE_SIZE = 4096
 };
 
-struct opl_state
+// Where an operator's envelope is.
+typedef enum dos_opl_envelope
 {
-	uint8_t regs[256] = {};
-	uint8_t index = 0;
-	opl_operator ops[opl_operators];
-	bool enabled = false; // set once a program writes a non-zero register
+	DOS_OPL_OFF = 0,
+	DOS_OPL_ATTACK = 1,
+	DOS_OPL_DECAY = 2,
+	DOS_OPL_SUSTAIN = 3,
+	DOS_OPL_RELEASE = 4
+} dos_opl_envelope;
+
+typedef struct dos_opl_operator
+{
+	double phase;
+	double envelope; // attenuation in dB, 96 = silent; power-on 96
+	dos_opl_envelope state;
+	double output;
+	double previous; // for feedback averaging
+	bool key_on;
+} dos_opl_operator;
+
+typedef struct dos_opl_state
+{
+	uint8_t regs[256];
+	uint8_t index;
+	dos_opl_operator ops[DOS_OPL_OPERATORS];
+	bool enabled; // set once a program writes a non-zero register
 
 	// The detection sequence has to answer straight away, so the register
 	// index and timer control are tracked outside the deferred replay.
-	uint8_t live_index = 0;
-	uint8_t live_timer = 0;
-};
+	uint8_t live_index;
+	uint8_t live_timer;
+} dos_opl_state;
 
-struct speaker_state
+typedef struct dos_speaker_state
 {
-	bool timer_gate = false;
-	bool data_bit = false;
-	double phase = 0;
-	bool level = false;
-};
+	bool timer_gate;
+	bool data_bit;
+	double phase;
+	bool level;
+} dos_speaker_state;
 
-struct sound_event
+typedef struct dos_sound_event
 {
-	uint64_t cycle = 0;
-	uint16_t port = 0;
-	uint16_t value = 0;
-};
+	uint64_t cycle;
+	uint16_t port;
+	uint16_t value;
+} dos_sound_event;
 
-constexpr int sound_queue_size = 4096;
-
-struct sound_state
+typedef struct dos_sound_state
 {
-	opl_state opl;
-	speaker_state speaker;
+	dos_opl_state opl;
+	dos_speaker_state speaker;
 
-	sound_event queue[sound_queue_size];
-	int queue_count = 0;
-	uint64_t last_cycle = 0;
-	bool enabled = false;
-	int volume = 100; // percent
-};
+	dos_sound_event queue[DOS_SOUND_QUEUE_SIZE];
+	size_t queue_count;
+	uint64_t last_cycle;
+	bool enabled;
+	uint32_t volume; // percent, power-on 100
+} dos_sound_state;
 
-void sound_reset(sound_state& s);
+void dos_sound_reset(dos_sound_state* s);
 
 // Records a write to an audio-visible port (0x388/0x389 for the OPL, 0x61 and
 // the timer for the speaker) so it can be replayed at the right sample.
-void sound_queue_write(machine_state& s, uint16_t port, uint16_t value);
+void dos_sound_queue_write(dos_machine* s, uint16_t port, uint16_t value);
 
-uint8_t opl_read_status(machine_state& s);
+uint8_t dos_opl_read_status(dos_machine* s);
 
-// Produces `frames` stereo-free 16-bit samples covering the span since the
-// previous call, and drops the events it consumed.
-void sound_render(machine_state& s, int16_t* out, int frames);
+// Produces out.len 16-bit mono samples covering the span since the previous
+// call, and drops the events it consumed.
+void dos_sound_render(dos_machine* s, dd_slice_i16 out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

@@ -1,4 +1,3 @@
-# This file is part of libdesktop, a C++20 platform layer for desktop applications
 # Copyright 2026 Zac Walker
 #
 # This Source Code Form is subject to the terms of the Mozilla Public
