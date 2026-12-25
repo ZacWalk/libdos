@@ -20,6 +20,7 @@ void dos_pit_reset(dos_pit_state* p)
 		p->channel[i].mode = 3;
 		p->channel[i].access = 3;
 		p->channel[i].gate = true;
+		p->channel[i].armed = true;
 		p->channel[i].counter = 0x10000;
 	}
 }
@@ -49,6 +50,7 @@ void dos_pit_step(dos_machine* s, uint64_t cycles)
 			continue;
 		}
 
+		const bool one_shot = c->mode == 0 || c->mode == 1;
 		const uint32_t period = channel_period(c);
 		uint64_t remaining = ticks;
 		while (remaining > 0)
@@ -59,14 +61,23 @@ void dos_pit_step(dos_machine* s, uint64_t cycles)
 				break;
 			}
 			remaining -= c->counter;
+			if (one_shot)
+			{
+				// The terminal count signals once; the counter then wraps and keeps counting down from 65536
+				// without reloading, until a new count is written.
+				if (i == 0 && c->armed)
+				{
+					dos_pic_raise(s, 0);
+				}
+				c->armed = false;
+				c->counter = 0x10000;
+				remaining %= 0x10000;
+				continue;
+			}
 			c->counter = period;
 			if (i == 0)
 			{
 				dos_pic_raise(s, 0);
-			}
-			if (c->mode == 0 || c->mode == 1)
-			{
-				break; // one-shot: fires once
 			}
 		}
 	}
@@ -145,6 +156,8 @@ void dos_pit_write(dos_machine* s, uint16_t port, uint8_t value)
 		c->write_high = false;
 		c->read_high = false;
 		c->latch_pending = false;
+		// A one-shot mode waits for its count; the periodic ones carry on until it comes.
+		c->armed = c->mode != 0 && c->mode != 1;
 		return;
 	}
 
@@ -165,6 +178,7 @@ void dos_pit_write(dos_machine* s, uint16_t port, uint8_t value)
 		break;
 	}
 	c->counter = channel_period(c);
+	c->armed = true;
 	dos_pit_sync(s); // a new count moves when channel 0 is next due
 	if (index == 2)
 	{
@@ -181,8 +195,15 @@ void dos_pic_reset(dos_pic_state* p)
 	p->slave.base = 0x70;
 }
 
+// On the AT the master's IRQ 2 input is the slave's output, and what the bus calls IRQ 2 arrives as IRQ 9.
+static uint32_t routed_irq(uint32_t irq)
+{
+	return irq == 2 ? 9 : irq;
+}
+
 void dos_pic_raise(dos_machine* s, uint32_t irq)
 {
+	irq = routed_irq(irq);
 	if (irq < 8)
 	{
 		s->pic.master.irr = (uint8_t)(s->pic.master.irr | (1u << irq));
@@ -195,6 +216,7 @@ void dos_pic_raise(dos_machine* s, uint32_t irq)
 
 void dos_pic_lower(dos_machine* s, uint32_t irq)
 {
+	irq = routed_irq(irq);
 	if (irq < 8)
 	{
 		s->pic.master.irr = (uint8_t)(s->pic.master.irr & ~(1u << irq));
@@ -225,10 +247,20 @@ static bool highest_pending(const dos_pic_chip* chip, uint32_t* irq)
 	return false;
 }
 
+// The master's requests, with IRQ 2 raised while the slave, cascaded onto it, has a request of its own ready.
+static uint8_t master_requests(const dos_pic_state* p)
+{
+	uint32_t slave = 0;
+	return (uint8_t)((p->master.irr & ~0x04u) | (highest_pending(&p->slave, &slave) ? 0x04u : 0x00u));
+}
+
 bool dos_pic_pending_vector(dos_machine* s, uint8_t* vector)
 {
+	// IRQ 2 on the master is the slave's output: it is requested exactly when the slave has a request ready.
+	dos_pic_chip master_chip = s->pic.master;
+	master_chip.irr = master_requests(&s->pic);
 	uint32_t master = 0;
-	if (!highest_pending(&s->pic.master, &master))
+	if (!highest_pending(&master_chip, &master))
 	{
 		return false;
 	}
@@ -239,10 +271,7 @@ bool dos_pic_pending_vector(dos_machine* s, uint8_t* vector)
 	}
 
 	uint32_t slave = 0;
-	if (!highest_pending(&s->pic.slave, &slave))
-	{
-		return false;
-	}
+	(void)highest_pending(&s->pic.slave, &slave);
 	*vector = (uint8_t)(s->pic.slave.base + slave);
 	return true;
 }
@@ -334,12 +363,17 @@ static void write_chip(dos_pic_chip* chip, uint16_t port, uint8_t value)
 
 uint8_t dos_pic_read(dos_machine* s, uint16_t port)
 {
-	const dos_pic_chip* chip = port < 0xa0 ? &s->pic.master : &s->pic.slave;
+	const bool master = port < 0xa0;
+	const dos_pic_chip* chip = master ? &s->pic.master : &s->pic.slave;
 	if ((port & 1) != 0)
 	{
 		return chip->imr;
 	}
-	return chip->read_isr ? chip->isr : chip->irr;
+	if (chip->read_isr)
+	{
+		return chip->isr;
+	}
+	return master ? master_requests(&s->pic) : chip->irr;
 }
 
 void dos_pic_write(dos_machine* s, uint16_t port, uint8_t value)

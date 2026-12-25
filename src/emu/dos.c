@@ -126,6 +126,47 @@ static void succeed(dos_machine* s)
 	set_carry(s, false);
 }
 
+// The DOS error a host's answer stands for, so a program can tell a missing file from a missing directory or a refusal;
+// otherwise for an answer DOS has no closer error for.
+static uint8_t host_error(dd_status status, uint8_t otherwise)
+{
+	if (status == DD_NOT_FOUND)
+	{
+		return error_file_not_found;
+	}
+	if (status == DD_NOT_DIRECTORY || status == DD_TOO_LARGE)
+	{
+		return error_path_not_found;
+	}
+	if (status == DD_ACCESS_DENIED || status == DD_IS_DIRECTORY || status == DD_EXISTS || status == DD_NOT_EMPTY ||
+	    status == DD_REFUSED)
+	{
+		return error_access_denied;
+	}
+	return status == DD_LIMIT ? error_too_many_files : otherwise;
+}
+
+// As host_error, for a call on path: a file that is missing because its directory is missing is DOS's path not found.
+static uint8_t path_error(dos_machine* s, dd_status status, dd_string path, uint8_t otherwise)
+{
+	const uint8_t code = host_error(status, otherwise);
+	if (code != error_file_not_found || !dos_host_present(&s->host) || s->host.directory_exists == NULL)
+	{
+		return code;
+	}
+	size_t cut = path.len;
+	while (cut > 0 && path.p[cut - 1] != '\\')
+	{
+		--cut;
+	}
+	// The root - "C:\" - is always there.
+	if (cut <= 3)
+	{
+		return code;
+	}
+	return s->host.directory_exists(s->host.ctx, dos_string_sub(path, 0, cut - 1)) ? code : error_path_not_found;
+}
+
 // ASCII only, whatever locale the process runs in.
 static char upper(char c)
 {
@@ -1549,11 +1590,11 @@ static void file_functions(dos_machine* s)
 		}
 		const uint8_t attributes = (uint8_t)(dos_cpu_cx(c) & 0x27);
 		uint8_t file = DOS_NO_FILE;
-		const bool opened = create ? dos_open_file(s, name, DOS_OPEN_READ_WRITE, true, false, attributes, &file)
-		                           : dos_open_file(s, name, open_access(dos_cpu_al(c)), false, false, 0, &file);
-		if (!opened)
+		const dd_status opened = create ? dos_open_file(s, name, DOS_OPEN_READ_WRITE, true, false, attributes, &file)
+		                                : dos_open_file(s, name, open_access(dos_cpu_al(c)), false, false, 0, &file);
+		if (opened != DD_OK)
 		{
-			fail(s, (uint8_t)(create ? error_access_denied : error_file_not_found));
+			fail(s, path_error(s, opened, name, (uint8_t)(create ? error_access_denied : error_file_not_found)));
 			return;
 		}
 		if (!create)
@@ -1679,9 +1720,15 @@ static void file_functions(dos_machine* s)
 	case 0x41: // delete
 	{
 		const dd_string name = read_dos_path(s, dos_cpu_ds(c), dos_cpu_dx(c), true, dd_slice_of(path, sizeof path));
-		if (name.len == 0 || !dos_host_present(&s->host) || s->host.file_delete(s->host.ctx, name) != DD_OK)
+		if (name.len == 0 || !dos_host_present(&s->host))
 		{
 			fail(s, error_file_not_found);
+			return;
+		}
+		const dd_status deleted = s->host.file_delete(s->host.ctx, name);
+		if (deleted != DD_OK)
+		{
+			fail(s, path_error(s, deleted, name, error_file_not_found));
 			return;
 		}
 		succeed(s);
@@ -1874,11 +1921,18 @@ static void file_functions(dos_machine* s)
 		{
 			target = read_dos_path(s, dos_cpu_es(c), dos_cpu_di(c), true, dd_slice_of(to, sizeof to));
 		}
-		if (target.len == 0 || !dos_host_present(&s->host) || s->host.file_rename(s->host.ctx, from, target) != DD_OK)
+		if (target.len == 0 || !dos_host_present(&s->host))
 		{
 			fail(s, error_file_not_found);
 			return;
 		}
+		const dd_status renamed = s->host.file_rename(s->host.ctx, from, target);
+		if (renamed != DD_OK)
+		{
+			fail(s, path_error(s, renamed, from, error_file_not_found));
+			return;
+		}
+		dos_rename_open_files(s, from, target);
 		succeed(s);
 		return;
 	}
@@ -1963,25 +2017,25 @@ void dos_release_file(dos_machine* s, uint8_t file)
 }
 
 // Opens a file on the host as dos_open_file asks: created, opened, or for appending opened to read and write - then as
-// asked, then created - and left at its end, over a ^Z that ends it.
-static bool open_on_host(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append,
-                         uint8_t attributes, uint32_t* handle)
+// asked, then created - and left at its end, over a ^Z that ends it. The host's answer to the last way tried.
+static dd_status open_on_host(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append,
+                              uint8_t attributes, uint32_t* handle)
 {
 	const dos_host* h = &s->host;
 	// Appending reads the last byte, so the file is opened for both.
-	bool open = create ? h->file_create(h->ctx, path, attributes, handle) == DD_OK
-	                   : h->file_open(h->ctx, path, append ? DOS_OPEN_READ_WRITE : access, handle) == DD_OK;
-	if (!open && append)
+	dd_status status = create ? h->file_create(h->ctx, path, attributes, handle)
+	                          : h->file_open(h->ctx, path, append ? DOS_OPEN_READ_WRITE : access, handle);
+	if (status != DD_OK && append)
 	{
-		open = h->file_open(h->ctx, path, access, handle) == DD_OK;
+		status = h->file_open(h->ctx, path, access, handle);
 	}
-	if (!open && append)
+	if (status != DD_OK && append)
 	{
-		open = h->file_create(h->ctx, path, attributes, handle) == DD_OK;
+		status = h->file_create(h->ctx, path, attributes, handle);
 	}
-	if (!open)
+	if (status != DD_OK)
 	{
-		return false;
+		return status;
 	}
 	if (append)
 	{
@@ -2002,16 +2056,16 @@ static bool open_on_host(dos_machine* s, dd_string path, dos_open_access access,
 			(void)h->file_seek(h->ctx, *handle, 0, DOS_SEEK_END, &at);
 		}
 	}
-	return true;
+	return DD_OK;
 }
 
-bool dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append, uint8_t attributes,
-                   uint8_t* file)
+dd_status dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append,
+                        uint8_t attributes, uint8_t* file)
 {
 	uint8_t slot = DOS_NO_FILE;
 	if (!allocate_file(s, &slot))
 	{
-		return false;
+		return DD_LIMIT;
 	}
 	dos_file* entry = &s->dos.files[slot];
 	reset_file(entry);
@@ -2019,9 +2073,14 @@ bool dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool 
 	if (device == DOS_DEVICE_NONE)
 	{
 		uint32_t handle = 0;
-		if (!dos_host_present(&s->host) || !open_on_host(s, path, access, create, append, attributes, &handle))
+		if (!dos_host_present(&s->host))
 		{
-			return false;
+			return DD_UNSUPPORTED;
+		}
+		const dd_status status = open_on_host(s, path, access, create, append, attributes, &handle);
+		if (status != DD_OK)
+		{
+			return status;
 		}
 		entry->host_handle = handle;
 		entry->host_open = true;
@@ -2031,7 +2090,42 @@ bool dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool 
 	entry->references = 1;
 	set_text(dd_slice_of(entry->path, sizeof entry->path), path);
 	*file = slot;
-	return true;
+	return DD_OK;
+}
+
+void dos_rename_open_files(dos_machine* s, dd_string from, dd_string to)
+{
+	if (from.len == 0)
+	{
+		return;
+	}
+	for (size_t i = 0; i < DOS_MAX_FILES; ++i)
+	{
+		dos_file* entry = &s->dos.files[i];
+		if (entry->references == 0 || entry->device != DOS_DEVICE_NONE)
+		{
+			continue;
+		}
+		const dd_string name = stored_text(dd_view_of(entry->path, sizeof entry->path));
+		if (name.len < from.len)
+		{
+			continue;
+		}
+		bool same = true;
+		for (size_t j = 0; same && j < from.len; ++j)
+		{
+			same = upper((char)name.p[j]) == upper((char)from.p[j]);
+		}
+		if (!same || (name.len > from.len && name.p[from.len] != '\\'))
+		{
+			continue;
+		}
+		char renamed[sizeof entry->path] = {0};
+		dos_string_buf text = dos_string_buf_make(dd_slice_of(renamed, sizeof renamed));
+		dos_string_buf_add(&text, to);
+		dos_string_buf_add(&text, dos_string_sub(name, from.len, name.len - from.len));
+		set_text(dd_slice_of(entry->path, sizeof entry->path), stored_text(dd_view_of(renamed, sizeof renamed)));
+	}
 }
 
 bool dos_read_handle(dos_machine* s, uint16_t handle, dd_slice_u8 data, size_t* count)
@@ -2954,7 +3048,7 @@ bool dos_interrupt(dos_machine* s, uint8_t vector)
 			}
 			const uint8_t attributes = (uint8_t)(dos_cpu_cx(c) & 0x27);
 			uint8_t file = DOS_NO_FILE;
-			if (!dos_open_file(s, resolved, DOS_OPEN_READ_WRITE, true, false, attributes, &file))
+			if (dos_open_file(s, resolved, DOS_OPEN_READ_WRITE, true, false, attributes, &file) != DD_OK)
 			{
 				break;
 			}

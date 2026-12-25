@@ -130,6 +130,7 @@ void dos_test_load_code(dos_machine* m, dd_view_u8 code)
 	dos_cpu_set_sp(&m->cpu, 0xfffe);
 	m->cpu.flags = 0x0202;
 	m->cpu.halted = false;
+	m->cpu.interrupt_shadow = false;
 }
 
 void dos_test_step(dos_machine* m, uint32_t count)

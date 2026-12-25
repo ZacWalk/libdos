@@ -949,7 +949,7 @@ static void disk_interrupt(dos_machine* s)
 		return;
 	}
 
-	case 0x05: // format a track: a floppy's sectors come back filled with F6h
+	case 0x05: // format a track: a floppy's sectors come back filled with F6h, a hard disk's with zeros
 	{
 		if (drive == NULL)
 		{
@@ -957,23 +957,28 @@ static void disk_interrupt(dos_machine* s)
 			return;
 		}
 		const dos_drive_geometry* g = &drive->geometry;
-		if (!hard)
+		// A hard disk's cylinder has ten bits, the top two in CL's; a floppy's fits CH.
+		const uint32_t cylinder = dos_cpu_ch(c) | (hard ? (uint32_t)(dos_cpu_cl(c) & 0xc0) << 2 : 0u);
+		if (cylinder >= g->cylinders || (uint32_t)dos_cpu_dh(c) >= g->heads)
 		{
-			if ((uint32_t)dos_cpu_ch(c) >= g->cylinders || (uint32_t)dos_cpu_dh(c) >= g->heads)
+			disk_finish(s, drive, hard, 0x04);
+			return;
+		}
+		uint8_t filled[DOS_SECTOR_SIZE];
+		memset(filled, hard ? 0x00 : 0xf6, sizeof filled);
+		const uint64_t first = ((uint64_t)cylinder * g->heads + dos_cpu_dh(c)) * g->sectors_per_track;
+		const uint64_t total = drive_sectors(drive);
+		for (uint32_t i = 0; i < g->sectors_per_track; ++i)
+		{
+			if (first + i >= total)
 			{
 				disk_finish(s, drive, hard, 0x04);
 				return;
 			}
-			uint8_t filled[DOS_SECTOR_SIZE];
-			memset(filled, 0xf6, sizeof filled);
-			const uint64_t first = ((uint64_t)dos_cpu_ch(c) * g->heads + dos_cpu_dh(c)) * g->sectors_per_track;
-			for (uint32_t i = 0; i < g->sectors_per_track; ++i)
+			if (drive_write(drive, first + i, dos_view_u8_make(filled, DOS_SECTOR_SIZE)) != DD_OK)
 			{
-				if (drive_write(drive, first + i, dos_view_u8_make(filled, DOS_SECTOR_SIZE)) != DD_OK)
-				{
-					disk_finish(s, drive, hard, 0xcc);
-					return;
-				}
+				disk_finish(s, drive, hard, 0xcc);
+				return;
 			}
 		}
 		disk_finish(s, drive, hard, 0);

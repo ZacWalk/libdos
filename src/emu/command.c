@@ -886,6 +886,7 @@ static uint8_t command_ren(dos_machine* s, dd_string argument, const printer* p)
 		print_error(p, (dd_string)DD_STR("Duplicate file name or File not found"));
 		return 1;
 	}
+	dos_rename_open_files(s, path_text(&from), path_text(&to));
 	return 0;
 }
 
@@ -1677,7 +1678,7 @@ static dos_command_result run_simple_line(dos_machine* s, dd_string line, uint16
 	if (input_name.len != 0)
 	{
 		path_buf input_path;
-		if (!dos_open_file(s, resolve(s, input_name, &input_path), DOS_OPEN_READ, false, false, 0, &input))
+		if (dos_open_file(s, resolve(s, input_name, &input_path), DOS_OPEN_READ, false, false, 0, &input) != DD_OK)
 		{
 			print_error(p, (dd_string)DD_STR("File not found"));
 			set_return_code(s, 1);
@@ -1687,7 +1688,8 @@ static dos_command_result run_simple_line(dos_machine* s, dd_string line, uint16
 	if (output_name.len != 0)
 	{
 		path_buf output_path;
-		if (!dos_open_file(s, resolve(s, output_name, &output_path), DOS_OPEN_WRITE, !append, append, 0, &output))
+		if (dos_open_file(s, resolve(s, output_name, &output_path), DOS_OPEN_WRITE, !append, append, 0, &output) !=
+		    DD_OK)
 		{
 			release_files(s, input, output);
 			print_error(p, (dd_string)DD_STR("File creation error"));

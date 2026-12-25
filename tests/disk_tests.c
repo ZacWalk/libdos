@@ -479,6 +479,14 @@ static void test_floppy_read(dd_test* t)
 	DD_EXPECT_STATUS(t, DD_IS_DIRECTORY, read_file(&scratch, &image, volume, "\\sub", &data, &error));
 	DD_EXPECT(t, error_says(&error, "directory"));
 	DD_EXPECT_STATUS(t, DD_NOT_DIRECTORY, read_file(&scratch, &image, volume, "\\command.com\\x", &data, &error));
+
+	/* A name that really starts with E5h is stored as 05h: it lists with its E5h, and that path reads it. */
+	floppy_storage[cluster_at(33) + 96] = 0x05;
+	DD_EXPECT_OK(t, list_entries(t, &scratch, &image, volume, &entries, &error));
+	DD_EXPECT(t, lists(&entries, "\\SUB\\\xe5NNER.TXT"));
+	DD_EXPECT_OK(t, read_file(&scratch, &image, volume, "\\sub\\\xe5nner.txt", &data, &error));
+	DD_EXPECT_BYTES(t, dd_string_bytes(dos_test_str("hello")), data);
+	DD_EXPECT_STATUS(t, DD_NOT_FOUND, read_file(&scratch, &image, volume, "\\sub\\inner.txt", &data, &error));
 	dd_arena_free(&scratch);
 }
 
@@ -960,6 +968,31 @@ static void test_hard_disk_damaged(dd_test* t)
 	patch_sector(t, &image, 10080, 0x1d6, 10080);
 	DD_EXPECT_OK(t, read_volumes(t, &scratch, &reader, &volumes, &error));
 	DD_EXPECT_EQ_U64(t, 4, volumes.count); /* put back, the disk reads as it did */
+
+	/* A parameter block that claims more sectors than C:'s partition holds: the clusters past the partition are not
+	   C:'s, so it counts no more of them and lists as it did. */
+	const uint32_t clusters = volumes.v[0].volume.clusters;
+	sector_of(&image, 63, sector);
+	uint8_t original[DOS_DISK_SECTOR_SIZE];
+	memcpy(original, sector, sizeof sector);
+	const uint32_t total = sector[0x13] != 0 || sector[0x14] != 0
+	                           ? (uint32_t)(sector[0x13] | sector[0x14] << 8)
+	                           : (uint32_t)(sector[0x20] | sector[0x21] << 8 | sector[0x22] << 16 | sector[0x23] << 24);
+	const uint32_t claimed = total + 2000;
+	sector[0x13] = 0;
+	sector[0x14] = 0;
+	for (size_t i = 0; i < 4; ++i)
+	{
+		sector[0x20 + i] = (uint8_t)(claimed >> (8 * i));
+	}
+	DD_EXPECT_OK(t, dos_test_sectors_write(&image, 63 * DOS_DISK_SECTOR_SIZE, dd_view_of(sector, sizeof sector)));
+	DD_EXPECT_OK(t, read_volumes(t, &scratch, &reader, &volumes, &error));
+	if (DD_EXPECT(t, volumes.count == 4 && volumes.v[0].volume.formatted))
+	{
+		DD_EXPECT_EQ_U64(t, clusters, volumes.v[0].volume.clusters);
+		DD_EXPECT_OK(t, list_entries(t, &scratch, &reader, &volumes.v[0].volume, &entries, &error));
+	}
+	DD_EXPECT_OK(t, dos_test_sectors_write(&image, 63 * DOS_DISK_SECTOR_SIZE, dd_view_of(original, sizeof original)));
 
 	/* Cut after its master boot record, C: has nothing readable and the extended partition's EBR is not there. */
 	image.length = DOS_DISK_SECTOR_SIZE;

@@ -90,7 +90,8 @@ reaches the system, and its header names nothing of `sys`'s, so including it pul
 - **Agent tools never block the loop.** `dos_open`, `dos_type`, `dos_wait` and `dos_mouse` can wait for the screen:
   such a call holds one of 16 wait records by key - its index and generation - and is answered at a later step through
   `ui_agent_call_answer_when`. A cancelled call is never answered, so its record is taken again five seconds after its
-  wait would have run out; a call answered later than that finds its key stale and leaves the record alone. The
+  wait would have run out; a call answered later than that finds its key stale and leaves the record alone. A reset
+  or a mount ends every call waiting, which answers at once that its condition was not met. The
   agent's keys (up to 4096) and mouse events (up to 64) are queued and reach the machine a frame apart; a person's keys
   go to it at once.
 - **`heap.c` counts with `sys` atomics**: the platform calls the allocator from the loop, from `sys`'s pool while a
@@ -105,8 +106,8 @@ to the program, as a missing card is, or stops the machine with the reason in `d
 | --- | --- |
 | Processor | An 8086, 80186 or the 386 model, interpreted; see below |
 | Memory | 640 KB of RAM, the display window at A0000-BFFFF, read-only ROM above C0000, addresses wrapping at 1 MiB |
-| Timer | An 8253 at 1193182 Hz: channel 0 is IRQ 0, 18.2 times a second until reprogrammed; channel 2, the speaker |
-| Interrupts | Two 8259s, cascaded, with only the timer and the keyboard unmasked, as the BIOS leaves them |
+| Timer | An 8253 at 1193182 Hz: channel 0 is IRQ 0, 18.2 times a second until reprogrammed; channel 2, the speaker. Modes 0 and 1 signal once a count; the others repeat |
+| Interrupts | Two 8259s, the slave cascaded through the master's IRQ 2 (a request raised on IRQ 2 lands on IRQ 9, as on an AT), with only the timer and the keyboard unmasked, as the BIOS leaves them |
 | Keyboard | An 8042 giving XT scancodes (set 1); port 61h's refresh bit toggles with the cycle count |
 | Display | A VGA with the BIOS modes below, latches, the write modes, colour compare and retrace from the cycle count |
 | Sound | An AdLib (OPL2) and the PC speaker |
@@ -117,13 +118,19 @@ to the program, as a missing card is, or stops the machine with the reason in `d
   prefix and no protected mode. A model without an opcode stops the machine with `DD_UNSUPPORTED`: the 80186 lacks 0Fh
   and 64h-67h, and the 8086 also 60h-6Fh, C0h, C1h, C8h and C9h. The strict 8086 also refuses WAIT, the x87 escapes,
   LOCK and HLT, which a program on an XT without a coprocessor has no business executing. The 8086 models behave as an
-  8088 where it differs - PUSH SP, unmasked shift counts, segment fields 4-7 - and stop at an encoding that means
-  nothing (`DD_MALFORMED`); the others record it in `dos_machine_error` and carry on.
+  8088 where it differs - PUSH SP, unmasked shift counts, segment fields 4-7, MOV CS and the register forms of POP and
+  MOV immediate's unused fields - and stop at an encoding that means nothing (`DD_MALFORMED`); the others record it in
+  `dos_machine_error`, do nothing for it and carry on. An encoding that means nothing on any model - LEA, LES, LDS or
+  BOUND of a register, a far CALL or JMP through one, FEh's fields 2-7, a segment field past the model's registers -
+  changes no register and transfers no control. BOUND's fault (INT 5) returns to the BOUND, as an 80186 does.
 - **Time** is counted in cycles the interpreter estimates - a base cost an instruction, more for memory operands, taken
   jumps, multiplication, division and shifts - not from an 8088's timing tables. `dos_machine_set_cpu_hz` (8 MHz at
   power-on) sets how many make a sixtieth of a second and how fast the timer counts against them.
 - **Interrupts** are taken between instructions, never inside a prefix, and only with IF set. One may land in the
-  middle of a REP, which then resumes from its prefix with what CX is left.
+  middle of a REP, which then resumes from its prefix with what CX is left. None is taken after an STI that sets IF,
+  or after a load of SS - or, on the 8086 models, of any segment register - until the next instruction has run; TF
+  waits for the same instruction. With TF set, INT 1 follows each instruction but an INT, a fault or a prefix; a REP
+  traps after each repetition and resumes from its prefix.
 - **Memory** has one path, `dos_mem_read8` and `dos_mem_write8` in `machine-state.h`, which masks the address to 20
   bits for guest accesses. Port 92h reports A20 enabled, but it does not change that wrapping. A booted machine with
   less than 640 KB reads FFh above its RAM, and writes there are lost.
@@ -191,8 +198,9 @@ stopped when there is nothing to boot. A program jumping to FFFF:0000 reboots th
 settings and the cycle count. `dos_machine_set_memory_kb` gives the machine 32 to 640 KB, kept across a power-on.
 
 In boot mode the mapped DOS steps aside: the callbacks go straight to the BIOS, and the DOS on the disk installs its own
-handlers. INT 13h returns with interrupts enabled; formatting a track fills it with F6h; a drive with no disk in it
-answers 80h and a drive that is not there 01h. The clock calls fail, as on a 5150, which has no clock chip.
+handlers. INT 13h returns with interrupts enabled; formatting a track fills a floppy's with F6h and a hard disk's with
+zeros; a drive with no disk in it answers 80h and a drive that is not there 01h. The clock calls fail, as on a 5150,
+which has no clock chip.
 
 ## The folder host
 

@@ -428,10 +428,10 @@ static void keep_words(char* out, dd_string words)
 	out[words.len < (size_t)DUI_WAIT_TEXT ? words.len : 0] = 0;
 }
 
-static bool wait_matched(dui_app* a, const dui_wait* w)
+bool dui_wait_matched(dui_app* a, const dui_wait* w)
 {
 	dd_string screen;
-	if (a->machine == NULL || !dui_queues_empty(a))
+	if (w->ended || a->machine == NULL || !dui_queues_empty(a))
 	{
 		return false;
 	}
@@ -455,13 +455,26 @@ static bool wait_matched(dui_app* a, const dui_wait* w)
 	return w->gone[0] == 0 || !holds(screen, w->gone);
 }
 
-/* A stopped machine ends the wait, but only the requested condition can match it - which a stale key's never does. */
+void dui_end_waits(dui_app* a)
+{
+	size_t i;
+	for (i = 0; i < (size_t)DUI_WAITS; ++i)
+	{
+		if (a->waits[i].used)
+		{
+			a->waits[i].ended = true;
+		}
+	}
+}
+
+/* A stopped machine, or a reset or a mount, ends the wait, but only the requested condition can match it - which a
+   stale key's never does. */
 static bool wait_ready(void* ctx)
 {
 	dui_app* a = dui_app_get();
 	const dui_wait* w = dui_wait_of(a, (uintptr_t)ctx);
 	return a->machine == NULL || dos_machine_exited(a->machine) || dos_machine_faulted(a->machine) ||
-	       (w != NULL && wait_matched(a, w));
+	       (w != NULL && (w->ended || dui_wait_matched(a, w)));
 }
 
 /* A stale key's call has run past its time, and its record, another call's now, is left alone. */
@@ -469,15 +482,18 @@ static void wait_answer(void* ctx, bool ready, ui_agent_result* result)
 {
 	dui_app* a = dui_app_get();
 	dui_wait* w = dui_wait_of(a, (uintptr_t)ctx);
-	const bool matched = ready && w != NULL && wait_matched(a, w);
+	const bool ended = w != NULL && w->ended;
+	const bool matched = ready && w != NULL && dui_wait_matched(a, w);
 	if (w != NULL)
 	{
 		w->used = false;
 	}
 	if (!matched)
 	{
-		ui_agent_result_say(result, cstr(ready ? "The machine stopped before the condition was met. "
-		                                       : "The wait ran out first. "));
+		ui_agent_result_say(result,
+		                    cstr(ended   ? "The machine was reset, or a folder mounted, before the condition was met. "
+		                         : ready ? "The machine stopped before the condition was met. "
+		                                 : "The wait ran out first. "));
 	}
 	view_result(a, result, true, matched);
 }
@@ -546,6 +562,8 @@ static void run_open(void* ctx, ui_agent_call* call)
 	}
 	keep_words(w->text, wait_text);
 	w->prompt = wait_prompt;
+	/* The mount the open made ended every wait, this call's own among them, which watches the session it started. */
+	w->ended = false;
 	answer_when_ready(call, a, w, timeout_ms);
 }
 

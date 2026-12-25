@@ -430,6 +430,52 @@ static void test_handles(dd_test* t)
 	dos_fake_host_destroy(host);
 }
 
+/* A file opened in a directory that is not there is path not found, not file not found; and a file renamed while open
+   is known to the system file table by its new name, so its date and time are its own. */
+static void test_rename_open(dd_test* t)
+{
+	static const uint8_t program[0x60] = {
+		0xba,         0x30, 0x01, /* mov dx,NOPE\X.TXT */
+		0xb8,         0x00, 0x3d, /* mov ax,3D00h */
+		0xcd,         0x21,       /* int 21h */
+		0xa3,         0x50, 0x01, /* mov [150h],ax */
+		0xba,         0x40, 0x01, /* mov dx,A.TXT */
+		0xb8,         0x00, 0x3d, /* mov ax,3D00h */
+		0xcd,         0x21,       /* int 21h */
+		0xa3,         0x52, 0x01, /* mov [152h],ax */
+		0xba,         0x40, 0x01, /* mov dx,A.TXT */
+		0xbf,         0x48, 0x01, /* mov di,C.TXT */
+		0xb4,         0x56,       /* mov ah,56h */
+		0xcd,         0x21,       /* int 21h */
+		0xeb,         0xfe,       /* jmp $ */
+		[0x30] = 'N', 'O',  'P',  'E', '\\', 'X',          '.', 'T', 'X', 'T', 0, [0x40] = 'A',
+		'.',          'T',  'X',  'T', 0,    [0x48] = 'C', '.', 'T', 'X', 'T', 0,
+	};
+	dos_fake_host* host = dos_fake_host_create(t);
+	dos_machine* m = dos_test_machine(t);
+	if (host != NULL && m != NULL)
+	{
+		DD_EXPECT(t, dos_fake_host_add_text(host, "C:\\A.TXT", "aa"));
+		const dos_host table = dos_fake_host_table(host);
+		dos_machine_set_host(m, &table);
+		if (DD_EXPECT_OK(t, dos_machine_load_program(m, dd_view_of(program, sizeof program),
+		                                             dos_test_str("C:\\TEST.COM"), dos_test_str(""), NULL)))
+		{
+			dos_test_frames(m, 5);
+			const uint16_t psp = m->dos.psp_segment;
+			DD_EXPECT_EQ_U64(t, 3, dos_read16(m, psp, 0x150));
+			DD_EXPECT(t, dos_fake_host_has_file(host, "C:\\C.TXT") && !dos_fake_host_has_file(host, "C:\\A.TXT"));
+			const uint8_t file = dos_handle_file(m, dos_read16(m, psp, 0x152));
+			if (DD_EXPECT(t, file != DOS_NO_FILE))
+			{
+				DD_EXPECT(t, strcmp(m->dos.files[file].path, "C:\\C.TXT") == 0);
+			}
+		}
+	}
+	dos_test_machine_free(t, m);
+	dos_fake_host_destroy(host);
+}
+
 /* COMMAND.COM /C, carried out natively: built-in commands, redirection, a program found along PATH and its exit code,
    a host's own program, and the console a host takes over. */
 static void test_command_line(dd_test* t)
@@ -775,6 +821,7 @@ static const dd_test_case cases[] = {
 	{"console_keys", test_console_keys},
 	{"psp_memory", test_psp_memory},
 	{"handles", test_handles},
+	{"rename_open", test_rename_open},
 	{"command_line", test_command_line},
 	{"command_line_more", test_command_line_more},
 	{"console_screen", test_console_screen},

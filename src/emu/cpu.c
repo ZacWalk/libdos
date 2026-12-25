@@ -119,6 +119,7 @@ typedef struct x86
 	uint16_t saved_ip;
 	uint16_t saved_cs;
 	uint32_t cycles;
+	bool trap_shadow; // a load of SS: no single-step trap after this instruction
 } x86;
 
 static inline void undefined(x86* x, const char* what)
@@ -145,19 +146,34 @@ static inline bool missing(const x86* x, uint8_t opcode)
 	return missing_table[x->s->model][opcode];
 }
 
-// A segment register field: 4-7 repeat ES-DS on an 8086, and name FS,
-// GS or nothing on a 386.
-static inline uint32_t segment_register(x86* x, uint32_t field)
+// A segment register field, in *out: 4-7 repeat ES-DS on an 8086, and name FS, GS or nothing on a 386. False, with the
+// encoding reported, for a field that names no register.
+static inline bool segment_register(x86* x, uint32_t field, uint32_t* out)
 {
 	if (x->s->model >= DOS_CPU_I8086)
 	{
-		return field & 3;
+		*out = field & 3;
+		return true;
 	}
 	if (field > DOS_SEG_GS)
 	{
 		undefined(x, "invalid segment register");
+		return false;
 	}
-	return field > DOS_SEG_GS ? DOS_SEG_ES : field;
+	*out = field;
+	return true;
+}
+
+// After a segment register is loaded by MOV or POP. A load of SS holds off hardware interrupts and the single-step trap
+// for one instruction, so the MOV SP that normally follows completes the switch of stacks first; an 8086 does this
+// for a load of any segment register.
+static inline void segment_loaded(x86* x, uint32_t segment)
+{
+	if (segment == DOS_SEG_SS || x->s->model >= DOS_CPU_I8086)
+	{
+		x->c->interrupt_shadow = true;
+		x->trap_shadow = true;
+	}
 }
 
 static inline uint32_t physical(x86* x, uint16_t offset, uint32_t seg)
@@ -400,13 +416,15 @@ static inline void do_alu(x86* x)
 	{
 	case 0: add(x); break;
 	case 1: bitwise(x, (uint16_t)(x->destination | x->source)); break;
-	case 2:
-		x->source += cf(x) ? 1 : 0;
-		add(x);
+	case 2: // ADC: the carry is added with the source, not into it, so AF and OF see the operands as given
+		x->data = x->destination + x->source + (cf(x) ? 1u : 0u);
+		set_capzs(x);
+		set_of_add(x);
 		break;
-	case 3:
-		x->source += cf(x) ? 1 : 0;
-		sub(x);
+	case 3: // SBB
+		x->data = x->destination - x->source - (cf(x) ? 1u : 0u);
+		set_capzs(x);
+		set_of_sub(x);
 		break;
 	case 4: test_op(x, (uint16_t)x->destination, (uint16_t)x->source); break;
 	case 5: sub(x); break;
@@ -614,15 +632,16 @@ static inline void write_ea(x86* x, uint16_t value)
 	write_ea_again(x, value);
 }
 
-static inline void far_load(x86* x)
+static inline bool far_load(x86* x)
 {
 	if (!x->use_memory)
 	{
 		undefined(x, "far pointer needs memory operand");
-		return;
+		return false;
 	}
 	x->saved_ip = read_word(x, x->address, DOS_SEG_DEFAULT);
 	x->saved_cs = read_word(x, (uint16_t)(x->address + 2), DOS_SEG_DEFAULT);
+	return true;
 }
 
 static inline void far_jump(x86* x)
@@ -959,6 +978,7 @@ static void execute(x86* x)
 	case 0x17:
 	case 0x1f: // POP segreg
 		c->regs[DOS_REG_SEG + operation] = pop(x);
+		segment_loaded(x, operation);
 		break;
 
 	case 0x26:
@@ -1073,11 +1093,18 @@ static void execute(x86* x)
 	{
 		x->word_size = true;
 		effective_address(x);
+		if (!x->use_memory)
+		{
+			undefined(x, "BOUND needs a memory operand");
+			break;
+		}
 		const uint16_t index = get_reg(x);
 		const int16_t lower = (int16_t)read_word(x, x->address, DOS_SEG_DEFAULT);
 		const int16_t upper = (int16_t)read_word(x, (uint16_t)(x->address + 2), DOS_SEG_DEFAULT);
 		if ((int16_t)index < lower || (int16_t)index > upper)
 		{
+			// A fault: the handler returns to the BOUND, prefixes included, to try it again.
+			c->ip = c->instruction_ip;
 			dos_cpu_interrupt(s, DOS_INT_BOUND);
 		}
 		break;
@@ -1175,10 +1202,16 @@ static void execute(x86* x)
 		break;
 
 	case 0x8c: // MOV rm,segreg
+	{
 		effective_address(x);
 		x->word_size = true;
-		write_ea_again(x, c->regs[DOS_REG_SEG + segment_register(x, mod_rm_reg(x))]);
+		uint32_t segment = 0;
+		if (segment_register(x, mod_rm_reg(x), &segment))
+		{
+			write_ea_again(x, c->regs[DOS_REG_SEG + segment]);
+		}
 		break;
+	}
 
 	case 0x8d: // LEA
 		x->address = effective_address(x);
@@ -1186,18 +1219,39 @@ static void execute(x86* x)
 		if (!x->use_memory)
 		{
 			undefined(x, "LEA needs a memory operand");
+			break;
 		}
 		set_reg(x, x->address);
 		break;
 
 	case 0x8e: // MOV segreg,rm
+	{
 		x->word_size = true;
 		x->data = read_ea(x);
-		c->regs[DOS_REG_SEG + segment_register(x, mod_rm_reg(x))] = (uint16_t)x->data;
+		uint32_t segment = 0;
+		if (!segment_register(x, mod_rm_reg(x), &segment))
+		{
+			break;
+		}
+		// An 8086 loads CS as it would any other, jumping to CS:IP; later CPUs refuse it.
+		if (segment == DOS_SEG_CS && s->model < DOS_CPU_I8086)
+		{
+			undefined(x, "MOV CS is not allowed");
+			break;
+		}
+		c->regs[DOS_REG_SEG + segment] = (uint16_t)x->data;
+		segment_loaded(x, segment);
 		break;
+	}
 
 	case 0x8f: // POP rm
 		x->word_size = true;
+		// Only /0 is POP; an 8086 decodes no other field, which later CPUs refuse.
+		if (mod_rm_reg(x) != 0 && s->model < DOS_CPU_I8086)
+		{
+			undefined(x, "invalid POP rm operation");
+			break;
+		}
 		write_ea(x, pop(x));
 		break;
 
@@ -1360,14 +1414,23 @@ static void execute(x86* x)
 	case 0xc5: // LES / LDS
 		x->word_size = true;
 		effective_address(x);
-		far_load(x);
-		*mod_rm_rw(x) = x->saved_ip;
-		c->regs[DOS_REG_SEG + ((opcode & 1) == 0 ? DOS_SEG_ES : DOS_SEG_DS)] = x->saved_cs;
+		if (far_load(x))
+		{
+			*mod_rm_rw(x) = x->saved_ip;
+			c->regs[DOS_REG_SEG + ((opcode & 1) == 0 ? DOS_SEG_ES : DOS_SEG_DS)] = x->saved_cs;
+		}
 		break;
 
 	case 0xc6:
 	case 0xc7: // MOV rm,imm
 		effective_address(x);
+		// Only /0 is MOV; an 8086 decodes no other field, which later CPUs refuse.
+		if (mod_rm_reg(x) != 0 && s->model < DOS_CPU_I8086)
+		{
+			(void)fetch(x, x->word_size);
+			undefined(x, "invalid MOV rm,imm operation");
+			break;
+		}
 		write_ea_again(x, fetch(x, x->word_size));
 		break;
 
@@ -1664,6 +1727,10 @@ static void execute(x86* x)
 
 	case 0xfa:
 	case 0xfb: // CLI / STI
+		if (x->word_size && !dos_cpu_if(c))
+		{
+			c->interrupt_shadow = true;
+		}
 		set_if(x, x->word_size);
 		break;
 
@@ -1675,6 +1742,11 @@ static void execute(x86* x)
 	case 0xfe:
 	case 0xff: // group 4/5
 		effective_address(x);
+		if (opcode == 0xfe && mod_rm_reg(x) > 1)
+		{
+			undefined(x, "invalid group 4 operation");
+			break;
+		}
 		switch (mod_rm_reg(x))
 		{
 		case 0:
@@ -1687,8 +1759,10 @@ static void execute(x86* x)
 			x->cycles = 21;
 			break;
 		case 3: // CALL far [rm]
-			far_load(x);
-			far_call(x);
+			if (far_load(x))
+			{
+				far_call(x);
+			}
 			x->cycles = 37;
 			break;
 		case 4: // JMP rm
@@ -1696,8 +1770,10 @@ static void execute(x86* x)
 			x->cycles = 18;
 			break;
 		case 5: // JMP far [rm]
-			far_load(x);
-			far_jump(x);
+			if (far_load(x))
+			{
+				far_jump(x);
+			}
 			x->cycles = 24;
 			break;
 		case 6: // PUSH rm
@@ -1757,9 +1833,15 @@ static void execute(x86* x)
 			break;
 
 		case 0xa0: push(x, dos_cpu_fs(c)); break;
-		case 0xa1: dos_cpu_set_fs(c, pop(x)); break;
+		case 0xa1:
+			dos_cpu_set_fs(c, pop(x));
+			segment_loaded(x, DOS_SEG_FS);
+			break;
 		case 0xa8: push(x, dos_cpu_gs(c)); break;
-		case 0xa9: dos_cpu_set_gs(c, pop(x)); break;
+		case 0xa9:
+			dos_cpu_set_gs(c, pop(x));
+			segment_loaded(x, DOS_SEG_GS);
+			break;
 
 		case 0xa3:
 		case 0xab:
@@ -1814,7 +1896,10 @@ static void execute(x86* x)
 		case 0xb5: // LSS/LFS/LGS
 		{
 			effective_address(x);
-			far_load(x);
+			if (!far_load(x))
+			{
+				break;
+			}
 			*mod_rm_rw(x) = x->saved_ip;
 			const uint32_t which = second == 0xb2 ? DOS_SEG_SS : (second == 0xb4 ? DOS_SEG_FS : DOS_SEG_GS);
 			c->regs[DOS_REG_SEG + which] = x->saved_cs;
@@ -1889,6 +1974,7 @@ void dos_cpu_interrupt(dos_machine* s, uint8_t vector)
 	c->halted = false;
 	c->repeating = false;
 	c->prefix = false;
+	c->interrupted = true;
 }
 
 void dos_cpu_set_iret_flag(dos_machine* s, uint16_t mask, bool on)
@@ -1906,10 +1992,12 @@ uint32_t dos_cpu_step(dos_machine* s)
 	dos_cpu_state* c = &s->cpu;
 
 	// Hardware interrupts are taken between instructions, never inside a
-	// prefix sequence, but they may interrupt a REP. Nothing is requested
-	// almost all of the time, which is worth knowing before asking which.
+	// prefix sequence or in the shadow of an STI or a load of SS, but they
+	// may interrupt a REP. Nothing is requested almost all of the time,
+	// which is worth knowing before asking which.
+	const bool starting = !c->prefix && !c->repeating;
 	uint8_t vector = 0;
-	if (!c->prefix && dos_cpu_if(c) && (s->pic.master.irr | s->pic.slave.irr) != 0 &&
+	if (!c->prefix && !c->interrupt_shadow && dos_cpu_if(c) && (s->pic.master.irr | s->pic.slave.irr) != 0 &&
 	    dos_pic_pending_vector(s, &vector))
 	{
 		dos_pic_acknowledge(s, vector);
@@ -1930,9 +2018,31 @@ uint32_t dos_cpu_step(dos_machine* s)
 		return 8;
 	}
 
+	// The shadow covers one instruction, which this one is.
+	if (starting)
+	{
+		c->interrupt_shadow = false;
+	}
+	const bool trace = dos_cpu_tf(c);
+	c->interrupted = false;
 	x86 x = {.s = s, .c = c, .segment = DOS_SEG_DS, .cycles = 4};
 	execute(&x);
 	c->cycles += x.cycles;
 	++c->instructions;
+
+	// With TF set as an instruction starts, INT 1 follows it: after each
+	// repetition of a string instruction, but not after a prefix, a load of
+	// SS, or an instruction whose own interrupt has already cleared TF.
+	if (trace && !c->prefix && !x.trap_shadow && !c->interrupted && !dos_machine_faulted(s))
+	{
+		if (c->repeating)
+		{
+			c->ip = c->instruction_ip;
+			c->repeating = false;
+		}
+		dos_cpu_interrupt(s, DOS_INT_SINGLE_STEP);
+		x.cycles += 50;
+		c->cycles += 50;
+	}
 	return x.cycles;
 }

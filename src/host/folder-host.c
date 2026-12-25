@@ -1429,6 +1429,13 @@ static void mark_archive(folder_file* f)
 	{
 		return;
 	}
+	// The bit is set by name, so the name must still lead to this file: another file that has taken it is left alone.
+	sys_file_info named;
+	if (!followed_info(path_text(&f->path), &named) || named.kind != SYS_KIND_FILE || named.size != info.size ||
+	    named.created != info.created)
+	{
+		return;
+	}
 	// A file system that keeps no archive bit leaves the file as it is, as DOS on one would.
 	(void)sys_path_set_attributes(path_text(&f->path), info.attributes | SYS_ATTR_ARCHIVE, NULL);
 }
@@ -1632,6 +1639,51 @@ static dd_status file_delete(dos_folder_host* h, dd_string path)
 	return sys_path_delete(path_text(&where.path), NULL);
 }
 
+// Whether path is at, or inside, the host path prefix - in any case on Windows, whose names are caseless.
+static bool path_under(const dos_folder_host* h, const folder_path* path, const folder_path* prefix)
+{
+	if (path->len < prefix->len || (path->len > prefix->len && !is_separator(path->text[prefix->len], h->windows)))
+	{
+		return false;
+	}
+	for (size_t i = 0; i < prefix->len; ++i)
+	{
+		const char a = path->text[i];
+		const char b = prefix->text[i];
+		if (a != b && (!h->windows || folder_upper((uint8_t)a) != folder_upper((uint8_t)b)))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+// Open files keep the name they now have, so a write marks the archive bit of the file written rather than of whatever
+// takes its old name.
+static void follow_rename(dos_folder_host* h, const folder_path* from, const folder_path* to)
+{
+	for (uint32_t i = 0; i < DOS_FOLDER_MAX_FILES; ++i)
+	{
+		folder_file* f = &h->files[i];
+		if (f->file.native == 0 || !path_under(h, &f->path, from))
+		{
+			continue;
+		}
+		folder_path moved = *to;
+		const size_t rest = f->path.len - from->len;
+		if (moved.len + rest >= sizeof moved.text)
+		{
+			// The new name does not fit: the archive bit is left alone rather than set on another file.
+			f->written = true;
+			continue;
+		}
+		memcpy(moved.text + moved.len, f->path.text + from->len, rest);
+		moved.len += rest;
+		moved.text[moved.len] = 0;
+		f->path = moved;
+	}
+}
+
 // Never over a file that is there.
 static dd_status file_rename(dos_folder_host* h, dd_string from, dd_string to)
 {
@@ -1653,7 +1705,12 @@ static dd_status file_rename(dos_folder_host* h, dd_string from, dd_string to)
 	{
 		return DD_EXISTS;
 	}
-	return sys_path_rename(path_text(&source.path), path_text(&target.path), NULL);
+	const dd_status status = sys_path_rename(path_text(&source.path), path_text(&target.path), NULL);
+	if (status == DD_OK)
+	{
+		follow_rename(h, &source.path, &target.path);
+	}
+	return status;
 }
 
 // The bytes of the file at from, written to out through buffer.

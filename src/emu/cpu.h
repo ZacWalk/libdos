@@ -98,6 +98,11 @@ typedef struct dos_cpu_state
 	uint8_t segment_override; // DOS_SEG_ES to DOS_SEG_GS, or DOS_SEG_NONE
 	uint16_t instruction_ip;  // first byte of the instruction, prefixes included
 
+	// The instruction after an STI that set IF, or after a load of SS (of any segment register on an 8086), runs
+	// before a hardware interrupt is taken, so SS:SP or the stack switch it completes are not split.
+	bool interrupt_shadow;
+	bool interrupted; // the instruction raised an interrupt of its own, which clears TF before the trap is checked
+
 	bool halted;
 	uint64_t cycles;
 	uint64_t instructions; // one per repetition of a string instruction, as dos_cpu_step counts them
@@ -318,6 +323,10 @@ static inline bool dos_cpu_sf(const dos_cpu_state* c)
 static inline bool dos_cpu_if(const dos_cpu_state* c)
 {
 	return (c->flags & DOS_FLAG_IF) != 0;
+}
+static inline bool dos_cpu_tf(const dos_cpu_state* c)
+{
+	return (c->flags & DOS_FLAG_TF) != 0;
 }
 static inline bool dos_cpu_df(const dos_cpu_state* c)
 {

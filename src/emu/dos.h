@@ -169,10 +169,14 @@ bool dos_write_handle(dos_machine* s, uint16_t handle, dd_view_u8 data, size_t* 
 uint8_t dos_handle_file(dos_machine* s, uint16_t handle);
 
 // Opens (or creates, or opens for appending) a file - or a device such as NUL
-// - as a system file table entry with no handle yet, in *file: false if it
-// cannot be.
-bool dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append, uint8_t attributes,
-                   uint8_t* file);
+// - as a system file table entry with no handle yet, in *file. DD_LIMIT when
+// the table is full, else the host's answer when it cannot be opened.
+dd_status dos_open_file(dos_machine* s, dd_string path, dos_open_access access, bool create, bool append,
+                        uint8_t attributes, uint8_t* file);
+
+// Follows a rename on the host in the system file table: an open file named
+// from, or inside the directory from, is named by to from now on.
+void dos_rename_open_files(dos_machine* s, dd_string from, dd_string to);
 
 // Points a handle of the current process at a system file table entry and
 // returns the one it pointed at before, or DOS_NO_FILE; `file` DOS_NO_FILE
